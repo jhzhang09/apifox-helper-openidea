@@ -842,6 +842,7 @@ fn endpoints_and_line_markers_providers_index_spring_methods() {
     assert_eq!(eps.len(), 1);
     assert_eq!(eps[0].method.as_deref(), Some("GET"));
     assert_eq!(eps[0].path, "/orders/list");
+    assert_eq!(eps[0].location.range.start.line, 6);
 
     let doc = Document {
         path: "/project/src/OrderController.java".into(),
@@ -851,7 +852,91 @@ fn endpoints_and_line_markers_providers_index_spring_methods() {
     };
     let markers = plugin.line_markers(&doc);
     assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].line, 6);
     assert!(markers[0].tooltip.contains("GET") && markers[0].tooltip.contains("/orders/list"));
+}
+
+#[test]
+fn endpoints_and_line_markers_skip_multiline_javadoc_and_kdoc() {
+    use openidea_plugin::endpoints::EndpointsProvider;
+    use openidea_plugin::providers::{Document, Providers};
+
+    let h = MockHost::install();
+    let java_code = concat!(
+        "package demo;\n",                                     // 0
+        "import org.springframework.web.bind.annotation.*;\n", // 1
+        "@RestController\n",                                   // 2
+        "@RequestMapping(\"/orders\")\n",                      // 3
+        "public class DemoController {\n",                     // 4
+        "    /**\n",                                           // 5
+        "     * 创建订单。\n",                                 // 6
+        "     */\n",                                           // 7
+        "    @Deprecated\n",                                   // 8
+        "    @PostMapping(\"/create\")\n",                     // 9
+        "    public String create() { return \"\"; }\n",       // 10
+        "\n",                                                  // 11
+        "    /// 健康检查\n",                                  // 12
+        "    /// 第二行文档注释\n",                            // 13
+        "    @GetMapping(\"/ping\")\n",                        // 14
+        "    public String ping() { return \"ok\"; }\n",       // 15
+        "\n",                                                  // 16
+        "    /**\n",                                           // 17
+        "     * 无注解辅助方法。\n",                           // 18
+        "     */\n",                                           // 19
+        "    public String helper() { return \"\"; }\n",       // 20
+        "}\n",                                                 // 21
+    );
+    let kt_code = concat!(
+        "package demo\n",                                     // 0
+        "import org.springframework.web.bind.annotation.*\n", // 1
+        "@RestController\n",                                  // 2
+        "@RequestMapping(\"/items\")\n",                      // 3
+        "class ItemController {\n",                           // 4
+        "    /**\n",                                          // 5
+        "     * 查询条目列表。\n",                            // 6
+        "     */\n",                                          // 7
+        "    @GetMapping(\"/list\")\n",                       // 8
+        "    fun items(): String = \"\"\n",                   // 9
+        "}\n",                                                // 10
+    );
+    h.add_file("src/DemoController.java", java_code);
+    h.add_file("src/ItemController.kt", kt_code);
+
+    let classes = apifox_helper_openidea::source::parse("src/DemoController.java", java_code);
+    let helper = classes[0]
+        .methods
+        .iter()
+        .find(|m| m.name == "helper")
+        .expect("helper method");
+    assert_eq!(helper.line, 20);
+
+    let mut plugin = ApifoxHelper;
+    let eps = plugin.endpoints(&h.invocation()).unwrap();
+    let create_ep = eps.iter().find(|e| e.path == "/orders/create").unwrap();
+    let ping_ep = eps.iter().find(|e| e.path == "/orders/ping").unwrap();
+    let items_ep = eps.iter().find(|e| e.path == "/items/list").unwrap();
+    assert_eq!(create_ep.location.range.start.line, 8);
+    assert_eq!(ping_ep.location.range.start.line, 14);
+    assert_eq!(items_ep.location.range.start.line, 8);
+
+    let java_markers = plugin.line_markers(&Document {
+        path: "/project/src/DemoController.java".into(),
+        language: "java".into(),
+        text: java_code.into(),
+        version: 1,
+    });
+    assert_eq!(java_markers.len(), 2);
+    assert_eq!(java_markers[0].line, 8);
+    assert_eq!(java_markers[1].line, 14);
+
+    let kt_markers = plugin.line_markers(&Document {
+        path: "/project/src/ItemController.kt".into(),
+        language: "kotlin".into(),
+        text: kt_code.into(),
+        version: 1,
+    });
+    assert_eq!(kt_markers.len(), 1);
+    assert_eq!(kt_markers[0].line, 8);
 }
 
 #[test]
