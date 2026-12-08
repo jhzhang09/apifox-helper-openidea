@@ -884,7 +884,7 @@ fn cursor_endpoint_id(ctx: &Invocation) -> Option<(String, String)> {
     if let Ok(Some(snap)) = crate::snapshot::load(&root) {
         for c in &classes {
             for m in &c.methods {
-                if m.line <= line && m.end_line >= line {
+                if m.start_line <= line && m.end_line >= line {
                     let handler = format!("{}.{}", c.name, m.name);
                     if let Some(ep) = snap
                         .export

@@ -861,7 +861,12 @@ fn endpoints_and_line_markers_skip_multiline_javadoc_and_kdoc() {
     use openidea_plugin::endpoints::EndpointsProvider;
     use openidea_plugin::providers::{Document, Providers};
 
-    let h = MockHost::install();
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+    ]);
     let java_code = concat!(
         "package demo;\n",                                     // 0
         "import org.springframework.web.bind.annotation.*;\n", // 1
@@ -908,6 +913,7 @@ fn endpoints_and_line_markers_skip_multiline_javadoc_and_kdoc() {
         .iter()
         .find(|m| m.name == "helper")
         .expect("helper method");
+    assert_eq!(helper.start_line, 17);
     assert_eq!(helper.line, 20);
 
     let mut plugin = ApifoxHelper;
@@ -937,6 +943,50 @@ fn endpoints_and_line_markers_skip_multiline_javadoc_and_kdoc() {
     });
     assert_eq!(kt_markers.len(), 1);
     assert_eq!(kt_markers[0].line, 8);
+
+    // Placing the caret inside leading doc comments must still match the endpoint for cursor commands.
+    h.open_editor(
+        "/project/src/DemoController.java",
+        "java",
+        java_code,
+        &[(6, 6, 6, 6)],
+    );
+    let summary = plugin
+        .run_command("export-method", &h.invocation(), None)
+        .unwrap();
+    assert!(summary.is_some(), "export-method summary missing");
+    let exported: Value = serde_json::from_str(
+        &h.invocation()
+            .project()
+            .unwrap()
+            .read_file("apifox-openapi.json")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exported["paths"].as_object().unwrap().len(), 1);
+    assert!(exported["paths"]["/orders/create"]["post"].is_object());
+
+    // `///` doc comments also resolve via `Method.start_line`.
+    h.open_editor(
+        "/project/src/DemoController.java",
+        "java",
+        java_code,
+        &[(12, 4, 12, 4)],
+    );
+    plugin.run_command("open-panel", &h.invocation(), None).unwrap();
+    let focus_msg: Value = h
+        .view_messages()
+        .iter()
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .rfind(|v| v["op"] == "focus-endpoint")
+        .expect("focus-endpoint on /// doc comment");
+    assert!(
+        focus_msg["operationId"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ping"),
+        "focus_msg: {focus_msg}"
+    );
 }
 
 #[test]

@@ -71,7 +71,7 @@ impl Scope {
     }
     pub(crate) fn accepts(&self, c: &Class, m: &Method) -> bool {
         if let Some((path, line)) = &self.method_line {
-            return &c.path == path && m.line <= *line && m.end_line >= *line;
+            return &c.path == path && m.start_line <= *line && m.end_line >= *line;
         }
         self.paths.is_empty() || self.paths.iter().any(|p| path_matches(&c.path, p))
     }

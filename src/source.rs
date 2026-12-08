@@ -79,6 +79,7 @@ pub struct Method {
     pub annotations: Vec<Annotation>,
     pub params: Vec<Field>,
     pub doc: String,
+    pub start_line: u32,
     pub line: u32,
     pub end_line: u32,
 }
@@ -1712,6 +1713,7 @@ fn parse_tokens(
                             .filter_map(|p| field(p, kotlin))
                             .collect(),
                         doc: docs,
+                        start_line: ts[m].line,
                         line: ts[decl_start].line,
                         end_line: ts[finish.saturating_sub(1).min(ts.len() - 1)].line,
                     });
