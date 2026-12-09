@@ -353,6 +353,42 @@ class DisabledController { @GetMapping("/captchaEnabled") public String get(){re
 }
 
 #[test]
+fn feign_mirror_of_controller_route_is_hint_not_blocking_error() {
+    let controller = (
+        "src/main/java/demo/GrCartsController.java",
+        r#"@RestController @RequestMapping("/carts")
+class GrCartsController { @DeleteMapping("/clear/{userId}") public void clear(@PathVariable("userId") Long userId){} }"#,
+    );
+    let feign = (
+        "src/main/java/demo/ProductFeignService.java",
+        r#"@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService { @DeleteMapping("/clear/{userId}") void clear(@PathVariable("userId") Long userId); }"#,
+    );
+    for files in [vec![controller, feign], vec![feign, controller]] {
+        let result = export(&files);
+        assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+        assert_eq!(
+            result.endpoints[0].handler, "GrCartsController.clear",
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "Feign 镜像重复不应升级为阻断错误: {:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.contains("Feign 声明与控制器实现重复")),
+            "{:?}",
+            result.notices
+        );
+    }
+}
+
+#[test]
 fn optional_path_variables_only_appear_in_paths_that_declare_them() {
     let r = export(&[(
         "Api.java",

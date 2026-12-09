@@ -13,6 +13,7 @@
         --line: #dce1e8;
         --accent: #cf3656;
         --focus: #3374c9;
+        --ok: #177245;
         font:
           12px -apple-system,
           BlinkMacSystemFont,
@@ -28,6 +29,7 @@
           --line: #434a56;
           --accent: #fa7893;
           --focus: #6ca8f5;
+          --ok: #4cc38a;
         }
       }
       * {
@@ -115,6 +117,10 @@
       }
       .error {
         color: var(--accent);
+      }
+      .success {
+        color: var(--ok);
+        font-weight: 600;
       }
       .list {
         overflow-y: auto;
@@ -1000,6 +1006,9 @@
       <button role="menuitem" data-action="json-visible" class="hidden">
         导出筛选接口 (JSON)
       </button>
+      <button role="menuitem" data-action="copy-path" class="hidden">
+        复制接口路径
+      </button>
       <button role="menuitem" data-action="copy-curl" class="hidden">
         复制 cURL 命令
       </button>
@@ -1048,9 +1057,13 @@
         if (cls) n.className = cls;
         return n;
       };
-      function status(s, error = false) {
+      function status(s, error = false, success = false) {
         $("status").textContent = s;
         $("status").classList.toggle("error", error);
+        $("status").classList.toggle("success", success && !error);
+      }
+      function revealStatus() {
+        $("status").scrollIntoView?.({ block: "nearest" });
       }
       function scanTime(cached) {
         const valid = Number.isFinite(scannedAtMs) && scannedAtMs > 0;
@@ -1224,6 +1237,16 @@
       function send(v) {
         if (busy) return;
         if (v.op !== "list-projects") closeProjectPicker();
+        // 同步/导出耗时且含确认弹窗：先给出进行中反馈，结果回来再滚动到状态条，
+        // 避免用户在详情区看不到任何动静而重复点击。
+        if (v.op === "upload" || v.op === "export") {
+          const count = Array.isArray(v.selected) ? v.selected.length : 0;
+          status(
+            v.op === "upload"
+              ? `正在同步 ${count} 个接口到 Apifox，请稍候…`
+              : `正在导出 ${count} 个接口，请稍候…`,
+          );
+        }
         pendingAction = v.op;
         pendingId = ++requestSequence;
         lock(true);
@@ -1574,7 +1597,7 @@
             .querySelector(`[data-action="${act}"]`)
             ?.classList.toggle("hidden", !menuVisibleTarget);
         }
-        for (const act of ["copy-curl", "navigate"]) {
+        for (const act of ["copy-path", "copy-curl", "navigate"]) {
           menu
             .querySelector(`[data-action="${act}"]`)
             ?.classList.toggle("hidden", menuSingleEndpoint === null);
@@ -1645,6 +1668,12 @@
               scope: "project",
               selected: visibleIds,
               ...(base === "upload" ? {} : { format: base }),
+            });
+          } else if (action === "copy-path" && singleIndex !== null) {
+            send({
+              op: "copy",
+              text: result.endpoints[singleIndex].path,
+              label: "接口路径",
             });
           } else if (action === "copy-curl" && singleIndex !== null) {
             copyCurlFor(singleIndex);
@@ -3087,11 +3116,17 @@
           );
         } else if (v.op === "error") {
           status(v.message, true);
+          if (action === "upload" || action === "export") revealStatus();
           if (action === "list-projects") {
             projectListMessage = v.message;
             renderProjects();
           }
-        } else if (v.op === "notice") status(v.message);
+        } else if (v.op === "notice") {
+          const settled = action === "upload" || action === "export";
+          // 取消同步也走 notice：不当成功样式，仅普通提示。
+          status(v.message, false, settled && v.message !== "已取消同步");
+          if (settled) revealStatus();
+        }
       }
       openidea.onMessage((raw) => {
         const v = typeof raw === "string" ? JSON.parse(raw) : raw;

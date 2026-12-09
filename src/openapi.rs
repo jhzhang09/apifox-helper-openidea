@@ -1319,7 +1319,7 @@ pub fn generate_with_project(
     let mut endpoint_meta: Vec<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     let mut paths = json!({});
     let mut operation_ids = BTreeSet::new();
-    let mut route_entries: HashMap<(String, String), (usize, Vec<RouteConditions>)> =
+    let mut route_entries: HashMap<(String, String), (usize, Vec<RouteConditions>, bool)> =
         HashMap::new();
     for c in classes {
         // 仅声明方法映射不会注册 Spring 控制器；注释掉的类和外部 JAR 类不能制造重复路由。
@@ -1389,7 +1389,8 @@ pub fn generate_with_project(
                         );
                         let cond = route_conditions(&m.annotations, &effective_class);
                         let verb_lower = verb.to_lowercase();
-                        if let Some((idx, existing_conds)) =
+                        let current_is_feign = has(&effective_class.annotations, "FeignClient");
+                        if let Some((idx, existing_conds, existing_is_feign)) =
                             route_entries.get_mut(&(cleaned.clone(), verb_lower.clone()))
                         {
                             if existing_conds
@@ -1429,6 +1430,76 @@ pub fn generate_with_project(
                                 existing_conds.push(cond);
                                 continue;
                             }
+                            // Feign 接口常是下游控制器实现的镜像声明：同路由同方法又找到
+                            // 控制器实现时，保留控制器声明并只记结构提示，不能升级为
+                            // 阻断同步的重复路由错误。扫描顺序不定时，先到的是镜像时
+                            // 直接用当前控制器声明整条替换（含操作与来源信息）。
+                            if *existing_is_feign && !current_is_feign {
+                                if let Some(old_id) =
+                                    endpoints[*idx].operation.get("operationId").cloned()
+                                {
+                                    op["operationId"] = old_id;
+                                }
+                                let controller_name = op["x-apifox-folder"]
+                                    .as_str()
+                                    .unwrap_or(&c.name)
+                                    .to_string();
+                                let msg = format!(
+                                    "重复路由 {verb} {cleaned}：Feign 声明与控制器实现重复，已用控制器声明替换（{}）",
+                                    c.path
+                                );
+                                schemas.notices.insert(msg.clone());
+                                let mut ep_notices = schemas.op_notices.clone();
+                                if let Some(m) = &placeholder_notice {
+                                    ep_notices.insert(m.clone());
+                                }
+                                ep_notices.insert(msg);
+                                endpoint_meta[*idx] = (
+                                    schemas.op_warnings.clone(),
+                                    ep_notices,
+                                    schemas.op_touched.clone(),
+                                );
+                                if paths[&cleaned].is_null() {
+                                    paths[&cleaned] = json!({});
+                                }
+                                paths[&cleaned][&verb_lower] = op.clone();
+                                let ep = &mut endpoints[*idx];
+                                ep.handler = format!("{}.{}", c.name, m.name);
+                                ep.file = c.path.clone();
+                                ep.declaration_file =
+                                    em.is_inherited.then(|| declaration.path.clone());
+                                ep.line = m.line;
+                                ep.end_line = m.end_line;
+                                ep.operation = op;
+                                ep.module = c
+                                    .path
+                                    .rsplit_once("/src/")
+                                    .map(|(prefix, _)| prefix.rsplit('/').next().unwrap_or(prefix))
+                                    .unwrap_or("项目")
+                                    .to_string();
+                                ep.module_path = c
+                                    .path
+                                    .rsplit_once("/src/")
+                                    .map(|(prefix, _)| prefix)
+                                    .unwrap_or("")
+                                    .to_string();
+                                ep.package = c.package.clone();
+                                ep.controller = c.name.clone();
+                                ep.controller_name = controller_name;
+                                ep.warnings = Vec::new();
+                                ep.notices = Vec::new();
+                                *existing_is_feign = false;
+                                continue;
+                            }
+                            if !*existing_is_feign && current_is_feign {
+                                let msg = format!(
+                                    "重复路由 {verb} {cleaned}：Feign 声明与控制器实现重复，已保留控制器声明（{}），忽略 Feign 声明（{}）",
+                                    endpoints[*idx].file, c.path
+                                );
+                                schemas.notices.insert(msg.clone());
+                                endpoint_meta[*idx].1.insert(msg);
+                                continue;
+                            }
                             let msg = format!(
                                 "重复路由 {verb} {cleaned}（原始路由 {path}），保留首个声明（{}）",
                                 c.path
@@ -1459,8 +1530,10 @@ pub fn generate_with_project(
                         if let Some(msg) = placeholder_notice {
                             ep_notices.insert(msg);
                         }
-                        route_entries
-                            .insert((cleaned.clone(), verb_lower), (endpoints.len(), vec![cond]));
+                        route_entries.insert(
+                            (cleaned.clone(), verb_lower),
+                            (endpoints.len(), vec![cond], current_is_feign),
+                        );
                         endpoints.push(Endpoint {
                             method: verb.clone(),
                             path: cleaned,

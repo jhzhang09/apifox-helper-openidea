@@ -598,7 +598,10 @@ fn confirm_upload(ctx: &Invocation, export: &Export) -> Result<Option<String>, E
     )? {
         return Ok(None);
     }
-    Ok(Some(apifox::upload(&config, &export.document)?))
+    Ok(Some(format!(
+        "同步完成：{}",
+        apifox::upload(&config, &export.document)?
+    )))
 }
 fn configure(ctx: &Invocation) -> Result<Option<String>, Error> {
     let mut c = load_config(ctx)?;
