@@ -1,11 +1,11 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.19"
+version = "0.1.20"
 description = "从 Java/Kotlin Spring、JAX-RS 源码生成 OpenAPI，预览嵌套响应模型，同步到 Apifox 并调试 HTTP 接口。"
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
-change-notes = "在侧栏 Apifox 设置中支持直接保存/清除访问令牌并补全 Secrets 引导路径；精简侧栏扫描载荷并对超大结果自动分片传输，修复大项目触发 8 MiB 消息上限报错。"
+change-notes = "接口行号跳过前置文档注释，避免与 Javadoc 渲染图标叠加引发装订区抖动；Feign 镜像与控制器同路由重复时只记提示不阻断同步，侧栏新增复制接口路径，同步到 Apifox 增加进行中提示与成功/失败状态显示；修复 Java record 紧凑构造器误吞后续类型声明的解析问题。"
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.9"
