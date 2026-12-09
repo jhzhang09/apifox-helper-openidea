@@ -262,6 +262,7 @@ struct RouteEntry {
     conds: Vec<CondOrigin>,
     origin_is_feign: bool,
     has_controller: bool,
+    contrib_ops: Vec<(bool, Value)>,
 }
 fn update_endpoint_source(
     ep: &mut Endpoint,
@@ -1433,6 +1434,7 @@ pub fn generate_with_project(
                             conds: existing_conds,
                             origin_is_feign: existing_is_feign,
                             has_controller: existing_has_controller,
+                            contrib_ops: existing_contrib_ops,
                         }) = route_entries.get_mut(&(cleaned.clone(), verb_lower.clone()))
                         {
                             if existing_conds
@@ -1460,20 +1462,64 @@ pub fn generate_with_project(
                                             })
                                         })
                                         .collect();
-                                merge_operation(&mut endpoints[*idx].operation, &op);
-                                paths[&cleaned][&verb_lower] = endpoints[*idx].operation.clone();
-                                endpoint_meta[*idx]
-                                    .0
-                                    .extend(schemas.op_warnings.iter().cloned());
-                                endpoint_meta[*idx]
-                                    .1
-                                    .extend(schemas.op_notices.iter().cloned());
-                                if let Some(msg) = placeholder_notice {
-                                    endpoint_meta[*idx].1.insert(msg);
+                                let transition = *existing_is_feign
+                                    && !*existing_has_controller
+                                    && !current_is_feign;
+                                if transition {
+                                    // 镜像条目首次并入控制器贡献：整条换成控制器操作
+                                    // （保留 operationId），镜像侧独有字段/参数不保留，
+                                    // 使结果不依赖扫描顺序（控制器先到时镜像不并入）。
+                                    if let Some(old_id) =
+                                        endpoints[*idx].operation.get("operationId").cloned()
+                                    {
+                                        op["operationId"] = old_id;
+                                    }
+                                    let controller_name = op["x-apifox-folder"]
+                                        .as_str()
+                                        .unwrap_or(&c.name)
+                                        .to_string();
+                                    endpoints[*idx].operation = op.clone();
+                                    paths[&cleaned][&verb_lower] = op.clone();
+                                    let mut ep_notices = schemas.op_notices.clone();
+                                    if let Some(m) = &placeholder_notice {
+                                        ep_notices.insert(m.clone());
+                                    }
+                                    endpoint_meta[*idx] = (
+                                        schemas.op_warnings.clone(),
+                                        ep_notices,
+                                        schemas.op_touched.clone(),
+                                    );
+                                    *existing_contrib_ops = vec![(false, op)];
+                                    update_endpoint_source(
+                                        &mut endpoints[*idx],
+                                        c,
+                                        m,
+                                        declaration,
+                                        em.is_inherited,
+                                        controller_name,
+                                    );
+                                    *existing_has_controller = true;
+                                } else {
+                                    merge_operation(&mut endpoints[*idx].operation, &op);
+                                    paths[&cleaned][&verb_lower] =
+                                        endpoints[*idx].operation.clone();
+                                    endpoint_meta[*idx]
+                                        .0
+                                        .extend(schemas.op_warnings.iter().cloned());
+                                    endpoint_meta[*idx]
+                                        .1
+                                        .extend(schemas.op_notices.iter().cloned());
+                                    if let Some(msg) = placeholder_notice {
+                                        endpoint_meta[*idx].1.insert(msg);
+                                    }
+                                    endpoint_meta[*idx]
+                                        .2
+                                        .extend(schemas.op_touched.iter().cloned());
+                                    if !current_is_feign {
+                                        *existing_has_controller = true;
+                                    }
+                                    existing_contrib_ops.push((current_is_feign, op.clone()));
                                 }
-                                endpoint_meta[*idx]
-                                    .2
-                                    .extend(schemas.op_touched.iter().cloned());
                                 let msg = format!(
                                     "同路由条件重载 {verb} {cleaned} 已按 {} 合并到同一 OpenAPI 操作（{}）",
                                     reasons.join("/"),
@@ -1481,25 +1527,6 @@ pub fn generate_with_project(
                                 );
                                 schemas.notices.insert(msg.clone());
                                 endpoint_meta[*idx].1.insert(msg);
-                                if !current_is_feign {
-                                    if *existing_is_feign && !*existing_has_controller {
-                                        // 首个控制器贡献并入镜像条目时，来源信息同步切换到该
-                                        // 控制器声明，避免侧栏分组与源码跳转仍指向 Feign。
-                                        let controller_name = op["x-apifox-folder"]
-                                            .as_str()
-                                            .unwrap_or(&c.name)
-                                            .to_string();
-                                        update_endpoint_source(
-                                            &mut endpoints[*idx],
-                                            c,
-                                            m,
-                                            declaration,
-                                            em.is_inherited,
-                                            controller_name,
-                                        );
-                                    }
-                                    *existing_has_controller = true;
-                                }
                                 existing_conds.push(CondOrigin {
                                     cond,
                                     is_feign: current_is_feign,
@@ -1564,11 +1591,13 @@ pub fn generate_with_project(
                                 ep.operation = ep_operation;
                                 ep.warnings = Vec::new();
                                 ep.notices = Vec::new();
+                                *existing_contrib_ops = vec![(false, ep.operation.clone())];
                                 if let Some(prev) = existing_conds
                                     .iter_mut()
                                     .find(|prev| !cond.is_distinct_from(&prev.cond))
                                 {
                                     prev.is_feign = false;
+                                    prev.cond = cond.clone();
                                 }
                                 *existing_is_feign = false;
                                 *existing_has_controller = true;
@@ -1587,8 +1616,17 @@ pub fn generate_with_project(
                                     .as_str()
                                     .unwrap_or(&c.name)
                                     .to_string();
+                                let current_op = op.clone();
                                 let mut merged = op;
-                                merge_operation(&mut merged, &endpoints[*idx].operation.clone());
+                                // 只合并此前控制器声明的贡献，镜像侧独有参数/字段不带入，
+                                // 使合同不依赖扫描顺序（控制器先到时镜像不并入）。
+                                for (_, prev_op) in existing_contrib_ops
+                                    .iter()
+                                    .filter(|(is_feign, _)| !*is_feign)
+                                {
+                                    let prev_op = prev_op.clone();
+                                    merge_operation(&mut merged, &prev_op);
+                                }
                                 let msg = format!(
                                     "重复路由 {verb} {cleaned}：Feign 声明与控制器实现重复，已用控制器声明替换同条件变体（{}）",
                                     c.path
@@ -1625,7 +1663,10 @@ pub fn generate_with_project(
                                     .find(|prev| !cond.is_distinct_from(&prev.cond))
                                 {
                                     prev.is_feign = false;
+                                    prev.cond = cond.clone();
                                 }
+                                existing_contrib_ops.retain(|(is_feign, _)| !*is_feign);
+                                existing_contrib_ops.push((false, current_op));
                                 *existing_is_feign = false;
                                 continue;
                             }
@@ -1678,6 +1719,7 @@ pub fn generate_with_project(
                                 }],
                                 origin_is_feign: current_is_feign,
                                 has_controller: !current_is_feign,
+                                contrib_ops: vec![(current_is_feign, op.clone())],
                             },
                         );
                         endpoints.push(Endpoint {

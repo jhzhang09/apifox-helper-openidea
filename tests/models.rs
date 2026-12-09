@@ -391,7 +391,8 @@ interface ProductFeignService { @DeleteMapping("/clear/{userId}") void clear(@Pa
 #[test]
 fn feign_first_then_controller_overloads_preserve_all_variants() {
     // Feign 的 JSON 镜像先扫描到，控制器 form 变体先与之条件合并，JSON 变体随后
-    // 与镜像同条件重复：替换同条件变体时不能丢掉已并入的 form 变体。
+    // 与镜像同条件重复：替换同条件变体时不能丢掉已并入的 form 变体；镜像侧独有
+    // 参数 feignOnly 也不得进入最终合同（不依赖扫描顺序）。
     let result = export(&[
         (
             "src/main/java/demo/ProductFeignService.java",
@@ -400,7 +401,7 @@ import org.springframework.http.MediaType;
 @FeignClient(name = "product") @RequestMapping("/carts")
 interface ProductFeignService {
     @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
-    void upload(@RequestBody Payload body);
+    void upload(@RequestBody Payload body, @RequestParam String feignOnly);
 }
 class Payload { public String name; }
 "#,
@@ -436,6 +437,14 @@ class UploadController {
     assert!(
         content.contains_key("application/x-www-form-urlencoded"),
         "控制器 form 变体不应丢失: {content:?}"
+    );
+    let params = result.document["paths"]["/carts/upload"]["post"]["parameters"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        params.iter().all(|p| p["name"] != "feignOnly"),
+        "镜像侧独有参数不得进入合同: {params:?}"
     );
 }
 
@@ -493,6 +502,48 @@ class OtherUploadController {
         "控制器间同条件冲突应保留错误: {:?}",
         result.warnings
     );
+}
+
+#[test]
+fn feign_combined_consumes_replaced_by_controller_variants() {
+    // Feign 一条声明同时 consumes JSON+XML，控制器拆成 JSON、XML 两条变体：
+    // JSON 变体替换镜像后，存储条件必须换成 JSON 的实际条件，否则 XML 变体会
+    // 被误判为与已替换条件重叠的真冲突。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/multi", consumes = {MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_XML_VALUE})
+    void multi(@RequestBody Payload body);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/MultiController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/carts")
+class MultiController {
+    @PostMapping(value = "/multi", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public String multiJson(@RequestBody Payload body) { return ""; }
+    @PostMapping(value = "/multi", consumes = MediaType.APPLICATION_XML_VALUE)
+    public String multiXml(@RequestBody Payload body) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let content = result.document["paths"]["/carts/multi"]["post"]["requestBody"]["content"]
+        .as_object()
+        .expect("requestBody content");
+    assert!(content.contains_key("application/json"), "{content:?}");
+    assert!(content.contains_key("application/xml"), "{content:?}");
 }
 
 #[test]
