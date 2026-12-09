@@ -253,11 +253,44 @@ struct RouteConditions {
     params: BTreeSet<String>,
     headers: BTreeSet<String>,
 }
+struct CondOrigin {
+    cond: RouteConditions,
+    is_feign: bool,
+}
 struct RouteEntry {
     index: usize,
-    conds: Vec<RouteConditions>,
+    conds: Vec<CondOrigin>,
     origin_is_feign: bool,
     has_controller: bool,
+}
+fn update_endpoint_source(
+    ep: &mut Endpoint,
+    c: &Class,
+    m: &Method,
+    declaration: &Class,
+    inherited: bool,
+    controller_name: String,
+) {
+    ep.handler = format!("{}.{}", c.name, m.name);
+    ep.file = c.path.clone();
+    ep.declaration_file = inherited.then(|| declaration.path.clone());
+    ep.line = m.line;
+    ep.end_line = m.end_line;
+    ep.module = c
+        .path
+        .rsplit_once("/src/")
+        .map(|(prefix, _)| prefix.rsplit('/').next().unwrap_or(prefix))
+        .unwrap_or("项目")
+        .to_string();
+    ep.module_path = c
+        .path
+        .rsplit_once("/src/")
+        .map(|(prefix, _)| prefix)
+        .unwrap_or("")
+        .to_string();
+    ep.package = c.package.clone();
+    ep.controller = c.name.clone();
+    ep.controller_name = controller_name;
 }
 fn normalize_condition_expr(raw: &str, lowercase_key: bool) -> String {
     let trimmed = raw.trim();
@@ -1404,7 +1437,7 @@ pub fn generate_with_project(
                         {
                             if existing_conds
                                 .iter()
-                                .all(|prev| cond.is_distinct_from(prev))
+                                .all(|prev| cond.is_distinct_from(&prev.cond))
                             {
                                 // 已有控制器贡献时，后续 Feign 变体只是镜像，忽略它而不
                                 // 并入控制器操作（与重复分支的忽略语义一致）。
@@ -1422,7 +1455,8 @@ pub fn generate_with_project(
                                         .into_iter()
                                         .filter(|dim| {
                                             existing_conds.iter().any(|prev| {
-                                                cond.distinguishing_reasons(prev).contains(dim)
+                                                cond.distinguishing_reasons(&prev.cond)
+                                                    .contains(dim)
                                             })
                                         })
                                         .collect();
@@ -1448,18 +1482,46 @@ pub fn generate_with_project(
                                 schemas.notices.insert(msg.clone());
                                 endpoint_meta[*idx].1.insert(msg);
                                 if !current_is_feign {
+                                    if *existing_is_feign && !*existing_has_controller {
+                                        // 首个控制器贡献并入镜像条目时，来源信息同步切换到该
+                                        // 控制器声明，避免侧栏分组与源码跳转仍指向 Feign。
+                                        let controller_name = op["x-apifox-folder"]
+                                            .as_str()
+                                            .unwrap_or(&c.name)
+                                            .to_string();
+                                        update_endpoint_source(
+                                            &mut endpoints[*idx],
+                                            c,
+                                            m,
+                                            declaration,
+                                            em.is_inherited,
+                                            controller_name,
+                                        );
+                                    }
                                     *existing_has_controller = true;
                                 }
-                                existing_conds.push(cond);
+                                existing_conds.push(CondOrigin {
+                                    cond,
+                                    is_feign: current_is_feign,
+                                });
                                 continue;
                             }
                             // Feign 接口常是下游控制器实现的镜像声明：同路由同方法又找到
                             // 控制器实现时，保留控制器声明并只记结构提示，不能升级为
-                            // 阻断同步的重复路由错误。扫描顺序不定时，先到的是镜像且
-                            // 尚未并入任何控制器变体时，直接用当前控制器声明整条替换
-                            // （含操作与来源信息）；已有控制器变体并入时则以当前声明
-                            // 为底合并既有操作，只填缺失部分，避免丢掉先并入的变体。
-                            if *existing_is_feign && !*existing_has_controller && !current_is_feign
+                            // 阻断同步的重复路由错误。是否镜像重复取决于与当前声明
+                            // 条件重叠的那条既有声明来源：重叠的是 Feign 时按镜像处理，
+                            // 重叠的是控制器时是真冲突，必须保留错误级警告。扫描顺序
+                            // 不定时，先到的是镜像且尚未并入任何控制器变体时，直接用
+                            // 当前控制器声明整条替换（含来源信息）；已有控制器变体
+                            // 并入时则以当前声明为底合并既有操作，只填缺失部分，避免
+                            // 丢掉先并入的变体，并同步把来源切换到当前控制器声明。
+                            let overlapping_is_feign = existing_conds
+                                .iter()
+                                .find(|prev| !cond.is_distinct_from(&prev.cond))
+                                .map(|prev| prev.is_feign);
+                            if overlapping_is_feign == Some(true)
+                                && !*existing_has_controller
+                                && !current_is_feign
                             {
                                 if let Some(old_id) =
                                     endpoints[*idx].operation.get("operationId").cloned()
@@ -1490,40 +1552,41 @@ pub fn generate_with_project(
                                 }
                                 paths[&cleaned][&verb_lower] = op.clone();
                                 let ep = &mut endpoints[*idx];
-                                ep.handler = format!("{}.{}", c.name, m.name);
-                                ep.file = c.path.clone();
-                                ep.declaration_file =
-                                    em.is_inherited.then(|| declaration.path.clone());
-                                ep.line = m.line;
-                                ep.end_line = m.end_line;
-                                ep.operation = op;
-                                ep.module = c
-                                    .path
-                                    .rsplit_once("/src/")
-                                    .map(|(prefix, _)| prefix.rsplit('/').next().unwrap_or(prefix))
-                                    .unwrap_or("项目")
-                                    .to_string();
-                                ep.module_path = c
-                                    .path
-                                    .rsplit_once("/src/")
-                                    .map(|(prefix, _)| prefix)
-                                    .unwrap_or("")
-                                    .to_string();
-                                ep.package = c.package.clone();
-                                ep.controller = c.name.clone();
-                                ep.controller_name = controller_name;
+                                let ep_operation = op;
+                                update_endpoint_source(
+                                    ep,
+                                    c,
+                                    m,
+                                    declaration,
+                                    em.is_inherited,
+                                    controller_name,
+                                );
+                                ep.operation = ep_operation;
                                 ep.warnings = Vec::new();
                                 ep.notices = Vec::new();
+                                if let Some(prev) = existing_conds
+                                    .iter_mut()
+                                    .find(|prev| !cond.is_distinct_from(&prev.cond))
+                                {
+                                    prev.is_feign = false;
+                                }
                                 *existing_is_feign = false;
                                 *existing_has_controller = true;
                                 continue;
                             }
-                            if *existing_is_feign && *existing_has_controller && !current_is_feign {
+                            if overlapping_is_feign == Some(true)
+                                && *existing_has_controller
+                                && !current_is_feign
+                            {
                                 if let Some(old_id) =
                                     endpoints[*idx].operation.get("operationId").cloned()
                                 {
                                     op["operationId"] = old_id;
                                 }
+                                let controller_name = op["x-apifox-folder"]
+                                    .as_str()
+                                    .unwrap_or(&c.name)
+                                    .to_string();
                                 let mut merged = op;
                                 merge_operation(&mut merged, &endpoints[*idx].operation.clone());
                                 let msg = format!(
@@ -1549,6 +1612,20 @@ pub fn generate_with_project(
                                 }
                                 endpoints[*idx].operation = merged.clone();
                                 paths[&cleaned][&verb_lower] = merged;
+                                update_endpoint_source(
+                                    &mut endpoints[*idx],
+                                    c,
+                                    m,
+                                    declaration,
+                                    em.is_inherited,
+                                    controller_name,
+                                );
+                                if let Some(prev) = existing_conds
+                                    .iter_mut()
+                                    .find(|prev| !cond.is_distinct_from(&prev.cond))
+                                {
+                                    prev.is_feign = false;
+                                }
                                 *existing_is_feign = false;
                                 continue;
                             }
@@ -1595,7 +1672,10 @@ pub fn generate_with_project(
                             (cleaned.clone(), verb_lower),
                             RouteEntry {
                                 index: endpoints.len(),
-                                conds: vec![cond],
+                                conds: vec![CondOrigin {
+                                    cond,
+                                    is_feign: current_is_feign,
+                                }],
                                 origin_is_feign: current_is_feign,
                                 has_controller: !current_is_feign,
                             },

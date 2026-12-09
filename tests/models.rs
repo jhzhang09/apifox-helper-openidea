@@ -423,6 +423,12 @@ class UploadController {
     ]);
     assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert_eq!(result.endpoints[0].handler, "UploadController.uploadJson");
+    assert!(
+        result.endpoints[0].file.ends_with("UploadController.java"),
+        "{}",
+        result.endpoints[0].file
+    );
     let content = result.document["paths"]["/carts/upload"]["post"]["requestBody"]["content"]
         .as_object()
         .expect("requestBody content");
@@ -430,6 +436,62 @@ class UploadController {
     assert!(
         content.contains_key("application/x-www-form-urlencoded"),
         "控制器 form 变体不应丢失: {content:?}"
+    );
+}
+
+#[test]
+fn controller_conflict_on_merged_variant_still_errors_despite_feign_origin() {
+    // Feign JSON 先到，Controller A 的 form 变体与之条件合并，Controller B 又声明
+    // 同条件的 form 变体：冲突发生在两个控制器之间，不是镜像重复，必须仍报错，
+    // 不能因条目最初来自 Feign 就降级为提示并静默合并。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    void upload(@RequestBody Payload body);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/UploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class UploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+}
+"#,
+        ),
+        (
+            "src/main/java/demo/OtherUploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class OtherUploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("重复路由 POST /carts/upload")),
+        "控制器间同条件冲突应保留错误: {:?}",
+        result.warnings
     );
 }
 
