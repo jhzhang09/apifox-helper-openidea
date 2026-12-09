@@ -79,6 +79,7 @@ pub struct Method {
     pub annotations: Vec<Annotation>,
     pub params: Vec<Field>,
     pub doc: String,
+    pub start_line: u32,
     pub line: u32,
     pub end_line: u32,
 }
@@ -1697,6 +1698,10 @@ fn parse_tokens(
                         Some(EnumReturnExpr::Field(f)) => Some(f.clone()),
                         _ => None,
                     };
+                    let mut decl_start = m;
+                    while decl_start < n && t(ts, decl_start).starts_with("/**") {
+                        decl_start += 1;
+                    }
                     c.methods.push(Method {
                         returned_field,
                         returned_enum_expr,
@@ -1708,7 +1713,8 @@ fn parse_tokens(
                             .filter_map(|p| field(p, kotlin))
                             .collect(),
                         doc: docs,
-                        line: ts[m].line,
+                        start_line: ts[m].line,
+                        line: ts[decl_start].line,
                         end_line: ts[finish.saturating_sub(1).min(ts.len() - 1)].line,
                     });
                 }
