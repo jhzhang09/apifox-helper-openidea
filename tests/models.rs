@@ -389,6 +389,51 @@ interface ProductFeignService { @DeleteMapping("/clear/{userId}") void clear(@Pa
 }
 
 #[test]
+fn feign_first_then_controller_overloads_preserve_all_variants() {
+    // Feign 的 JSON 镜像先扫描到，控制器 form 变体先与之条件合并，JSON 变体随后
+    // 与镜像同条件重复：替换同条件变体时不能丢掉已并入的 form 变体。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    void upload(@RequestBody Payload body);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/UploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class UploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public String uploadJson(@RequestBody Payload body) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let content = result.document["paths"]["/carts/upload"]["post"]["requestBody"]["content"]
+        .as_object()
+        .expect("requestBody content");
+    assert!(content.contains_key("application/json"), "{content:?}");
+    assert!(
+        content.contains_key("application/x-www-form-urlencoded"),
+        "控制器 form 变体不应丢失: {content:?}"
+    );
+}
+
+#[test]
 fn optional_path_variables_only_appear_in_paths_that_declare_them() {
     let r = export(&[(
         "Api.java",
