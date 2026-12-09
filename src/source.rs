@@ -1369,6 +1369,7 @@ fn parse_tokens(
         };
         let is_enum = t(ts, cstart) == "enum" || t(ts, cstart.saturating_sub(1)) == "enum";
         let is_interface = t(ts, cstart) == "interface";
+        let is_record = t(ts, cstart) == "record";
         c.is_interface = is_interface;
         let mut p = (cstart + 2).min(ts.len());
         if t(ts, p) == "<" {
@@ -1600,6 +1601,15 @@ fn parse_tokens(
                     c.fields.push(f);
                 }
                 m = if t(ts, e) == ";" { e + 1 } else { e.max(n + 1) };
+                continue;
+            }
+            if is_record
+                && t(ts, n) == c.name.rsplit('.').next().unwrap_or(&c.name)
+                && t(ts, n + 1) == "{"
+            {
+                // record 紧凑构造器没有参数列表，按普通构造器整块跳过；若误入字段
+                // 分支，构造器体会拼进字段类型，并吞掉其后的嵌套类型声明。
+                m = paired(ts, n + 1) + 1;
                 continue;
             }
             let mut par = n;

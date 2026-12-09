@@ -547,6 +547,75 @@ class MultiController {
 }
 
 #[test]
+fn record_compact_constructor_does_not_swallow_following_types() {
+    // 紧凑构造器（无参数列表）曾被成员解析当成字段：构造体拼进字段类型产生
+    // 不可解析的伪类型，同文件其后的嵌套/同级类型也被一并吞掉（issue #3）。
+    let controller = (
+        "src/main/java/demo/FinishController.java",
+        r#"
+@RestController
+class FinishController {
+    @GetMapping("/finish") public QmsPatrolFinishDto finish() { return null; }
+}
+"#,
+    );
+    for dto_code in [
+        r#"
+package demo;
+import java.util.List;
+public record QmsPatrolFinishDto(List<NewPiece> rows, List<NewPiece> newPieces) {
+    public QmsPatrolFinishDto {
+        rows = rows == null ? List.of() : rows;
+        newPieces = newPieces == null ? List.of() : newPieces;
+    }
+    public record NewPiece(String name, int qty) {}
+}
+"#,
+        r#"
+package demo;
+import java.util.List;
+public record QmsPatrolFinishDto(List<NewPiece> rows, List<NewPiece> newPieces) {
+    public QmsPatrolFinishDto {
+        rows = rows == null ? List.of() : rows;
+        newPieces = newPieces == null ? List.of() : newPieces;
+    }
+}
+record NewPiece(String name, int qty) {}
+"#,
+    ] {
+        let result = export(&[
+            ("src/main/java/demo/QmsPatrolFinishDto.java", dto_code),
+            controller,
+        ]);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let document = serde_json::to_string(&result.document).unwrap();
+        assert!(!document.contains("x-apifox-unresolved"), "{document}");
+        assert!(!document.contains("QmsPatrolFinishDto{"), "{document}");
+        let schemas = result.document["components"]["schemas"]
+            .as_object()
+            .unwrap();
+        let dto = schemas
+            .values()
+            .find(|s| {
+                s["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.contains_key("rows"))
+            })
+            .expect("DTO schema");
+        let dto_props = dto["properties"].as_object().unwrap();
+        assert_eq!(dto_props.len(), 2, "{dto_props:?}");
+        assert!(
+            schemas.values().any(|s| {
+                s["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.contains_key("qty"))
+            }),
+            "嵌套/同级 NewPiece 应解析出字段: {schemas:?}"
+        );
+    }
+}
+
+#[test]
 fn optional_path_variables_only_appear_in_paths_that_declare_them() {
     let r = export(&[(
         "Api.java",
