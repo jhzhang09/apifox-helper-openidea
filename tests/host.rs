@@ -973,7 +973,9 @@ fn endpoints_and_line_markers_skip_multiline_javadoc_and_kdoc() {
         java_code,
         &[(12, 4, 12, 4)],
     );
-    plugin.run_command("open-panel", &h.invocation(), None).unwrap();
+    plugin
+        .run_command("open-panel", &h.invocation(), None)
+        .unwrap();
     let focus_msg: Value = h
         .view_messages()
         .iter()
