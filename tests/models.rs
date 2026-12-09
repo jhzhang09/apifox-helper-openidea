@@ -353,6 +353,200 @@ class DisabledController { @GetMapping("/captchaEnabled") public String get(){re
 }
 
 #[test]
+fn feign_mirror_of_controller_route_is_hint_not_blocking_error() {
+    let controller = (
+        "src/main/java/demo/GrCartsController.java",
+        r#"@RestController @RequestMapping("/carts")
+class GrCartsController { @DeleteMapping("/clear/{userId}") public void clear(@PathVariable("userId") Long userId){} }"#,
+    );
+    let feign = (
+        "src/main/java/demo/ProductFeignService.java",
+        r#"@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService { @DeleteMapping("/clear/{userId}") void clear(@PathVariable("userId") Long userId); }"#,
+    );
+    for files in [vec![controller, feign], vec![feign, controller]] {
+        let result = export(&files);
+        assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+        assert_eq!(
+            result.endpoints[0].handler, "GrCartsController.clear",
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "Feign 镜像重复不应升级为阻断错误: {:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.contains("Feign 声明与控制器实现重复")),
+            "{:?}",
+            result.notices
+        );
+    }
+}
+
+#[test]
+fn feign_first_then_controller_overloads_preserve_all_variants() {
+    // Feign 的 JSON 镜像先扫描到，控制器 form 变体先与之条件合并，JSON 变体随后
+    // 与镜像同条件重复：替换同条件变体时不能丢掉已并入的 form 变体；镜像侧独有
+    // 参数 feignOnly 也不得进入最终合同（不依赖扫描顺序）。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    void upload(@RequestBody Payload body, @RequestParam String feignOnly);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/UploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class UploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public String uploadJson(@RequestBody Payload body) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert_eq!(result.endpoints[0].handler, "UploadController.uploadJson");
+    assert!(
+        result.endpoints[0].file.ends_with("UploadController.java"),
+        "{}",
+        result.endpoints[0].file
+    );
+    let content = result.document["paths"]["/carts/upload"]["post"]["requestBody"]["content"]
+        .as_object()
+        .expect("requestBody content");
+    assert!(content.contains_key("application/json"), "{content:?}");
+    assert!(
+        content.contains_key("application/x-www-form-urlencoded"),
+        "控制器 form 变体不应丢失: {content:?}"
+    );
+    let params = result.document["paths"]["/carts/upload"]["post"]["parameters"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        params.iter().all(|p| p["name"] != "feignOnly"),
+        "镜像侧独有参数不得进入合同: {params:?}"
+    );
+}
+
+#[test]
+fn controller_conflict_on_merged_variant_still_errors_despite_feign_origin() {
+    // Feign JSON 先到，Controller A 的 form 变体与之条件合并，Controller B 又声明
+    // 同条件的 form 变体：冲突发生在两个控制器之间，不是镜像重复，必须仍报错，
+    // 不能因条目最初来自 Feign 就降级为提示并静默合并。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_JSON_VALUE)
+    void upload(@RequestBody Payload body);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/UploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class UploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+}
+"#,
+        ),
+        (
+            "src/main/java/demo/OtherUploadController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
+@RestController @RequestMapping("/carts")
+class OtherUploadController {
+    @PostMapping(value = "/upload", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public String uploadForm(ServerWebExchange exchange) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("重复路由 POST /carts/upload")),
+        "控制器间同条件冲突应保留错误: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn feign_combined_consumes_replaced_by_controller_variants() {
+    // Feign 一条声明同时 consumes JSON+XML，控制器拆成 JSON、XML 两条变体：
+    // JSON 变体替换镜像后，存储条件必须换成 JSON 的实际条件，否则 XML 变体会
+    // 被误判为与已替换条件重叠的真冲突。
+    let result = export(&[
+        (
+            "src/main/java/demo/ProductFeignService.java",
+            r#"
+import org.springframework.http.MediaType;
+@FeignClient(name = "product") @RequestMapping("/carts")
+interface ProductFeignService {
+    @PostMapping(value = "/multi", consumes = {MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_XML_VALUE})
+    void multi(@RequestBody Payload body);
+}
+class Payload { public String name; }
+"#,
+        ),
+        (
+            "src/main/java/demo/MultiController.java",
+            r#"
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/carts")
+class MultiController {
+    @PostMapping(value = "/multi", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public String multiJson(@RequestBody Payload body) { return ""; }
+    @PostMapping(value = "/multi", consumes = MediaType.APPLICATION_XML_VALUE)
+    public String multiXml(@RequestBody Payload body) { return ""; }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let content = result.document["paths"]["/carts/multi"]["post"]["requestBody"]["content"]
+        .as_object()
+        .expect("requestBody content");
+    assert!(content.contains_key("application/json"), "{content:?}");
+    assert!(content.contains_key("application/xml"), "{content:?}");
+}
+
+#[test]
 fn optional_path_variables_only_appear_in_paths_that_declare_them() {
     let r = export(&[(
         "Api.java",

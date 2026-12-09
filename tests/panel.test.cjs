@@ -724,6 +724,44 @@ test("搜索不改变文件夹操作范围，接口菜单仅导出当前接口",
   });
   p.dom.window.close();
 });
+test("右键单个接口可复制完整路径", () => {
+  const p = panel();
+  p.reply({ op: "scan", export: treeExport() });
+  context(p, p.$("list").querySelector('[data-endpoint="0"]'));
+  assert.equal(
+    p
+      .$("context-menu")
+      .querySelector('[data-action="copy-path"]')
+      .classList.contains("hidden"),
+    false,
+  );
+  action(p, "copy-path");
+  assert.deepEqual(p.sent.at(-1), {
+    op: "copy",
+    text: "/users",
+    label: "接口路径",
+  });
+  p.dom.window.close();
+});
+test("同步到 Apifox 先显示进行中，成功为成功样式，失败为错误样式", () => {
+  const p = panel();
+  p.reply({ op: "scan", export: treeExport() });
+  context(p, p.$("list").querySelector('[data-endpoint="0"]'));
+  action(p, "upload");
+  assert.match(p.$("status").textContent, /正在同步 1 个接口到 Apifox/);
+  assert.equal(p.$("status").classList.contains("error"), false);
+  p.reply({ op: "notice", message: "同步完成：接口新增 1，更新 0" });
+  assert.match(p.$("status").textContent, /同步完成：接口新增 1/);
+  assert.equal(p.$("status").classList.contains("success"), true);
+  assert.equal(p.$("status").classList.contains("error"), false);
+  context(p, p.$("list").querySelector('[data-endpoint="0"]'));
+  action(p, "upload");
+  p.reply({ op: "error", message: "Apifox 返回 HTTP 401，请检查令牌权限" });
+  assert.match(p.$("status").textContent, /HTTP 401/);
+  assert.equal(p.$("status").classList.contains("error"), true);
+  assert.equal(p.$("status").classList.contains("success"), false);
+  p.dom.window.close();
+});
 test("树叶名称和路径均可预览接口，展开全部与空搜索结果可恢复", () => {
   const p = panel();
   p.reply({ op: "scan", export: treeExport() });
