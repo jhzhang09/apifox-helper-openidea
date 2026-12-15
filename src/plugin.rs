@@ -25,8 +25,7 @@ const MAX_TOKEN_BYTES: usize = 4096;
 
 enum PendingConfirmKind {
     Upload {
-        config: Box<Config>,
-        document: Value,
+        batches: Vec<UploadBatch>,
     },
     Export {
         format: crate::export::Format,
@@ -112,8 +111,7 @@ fn confirm_or_defer(
 
 fn finish_panel_upload(
     root: &str,
-    config: Config,
-    document: Value,
+    batches: Vec<UploadBatch>,
     confirm_body: String,
     task: &host::Task,
     stage: &mut &'static str,
@@ -133,7 +131,7 @@ fn finish_panel_upload(
             *stage = "上传 OpenAPI 到 Apifox";
             task.report(0, None, Some("正在上传到 Apifox..."));
             let summary =
-                apifox::upload(&config, &document).map_err(|e| cancelled_error(stage, e))?;
+                run_upload_batches(&batches, Some(task)).map_err(|e| cancelled_error(stage, e))?;
             Ok(json!({
                 "op": "notice",
                 "message": format!("同步完成：{summary}")
@@ -141,13 +139,8 @@ fn finish_panel_upload(
         }
         ConfirmOutcome::Declined => Ok(json!({"op": "notice", "message": "已取消同步"})),
         ConfirmOutcome::Deferred => {
-            let confirm_id = store_pending_confirm(
-                root.to_owned(),
-                PendingConfirmKind::Upload {
-                    config: Box::new(config),
-                    document,
-                },
-            );
+            let confirm_id =
+                store_pending_confirm(root.to_owned(), PendingConfirmKind::Upload { batches });
             Ok(json!({
                 "op": "confirm-action",
                 "confirmId": confirm_id,
@@ -243,6 +236,7 @@ fn save_config(ctx: &Invocation, v: &Value) -> Result<(), Error> {
         serde_json::from_value(v.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
     let stored = load_config(ctx)?;
     config.module_urls = stored.module_urls;
+    config.module_settings = stored.module_settings;
     config.global_headers = stored.global_headers;
     config.base_url = stored.base_url;
     config.validate()?;
@@ -807,10 +801,159 @@ fn is_unresolved_type_warning(msg: &str) -> bool {
     msg.starts_with("无法解析类型 ") || msg.starts_with("无法解析父类型 ")
 }
 
+pub struct UploadBatch {
+    pub config: Config,
+    pub document: Value,
+    pub label: String,
+    pub endpoint_count: usize,
+    pub prefixes: Vec<String>,
+}
+
+fn batch_label(target: Option<u64>, endpoints: &[&openapi::Endpoint]) -> String {
+    let names: BTreeSet<&str> = endpoints
+        .iter()
+        .map(|ep| {
+            if ep.module.is_empty() {
+                "根项目"
+            } else {
+                ep.module.as_str()
+            }
+        })
+        .collect();
+    let local = names.into_iter().collect::<Vec<_>>().join("、");
+    let remote = match target {
+        Some(id) => format!("Apifox 模块 {id}"),
+        None => "默认模块".into(),
+    };
+    format!("{local} → {remote}")
+}
+
+/// 只保留 paths 可达的数据模型，避免分批上传时改变其他接口使用的模型。
+fn prune_unreferenced_schemas(document: &mut Value) {
+    let mut needed = BTreeSet::new();
+    let mut pending: Vec<&Value> = vec![&document["paths"]];
+    let schemas_map = document["components"]["schemas"].as_object();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|r| r.strip_prefix("#/components/schemas/"))
+                    && needed.insert(name.to_string())
+                    && let Some(schema) = schemas_map.and_then(|m| m.get(name))
+                {
+                    pending.push(schema);
+                }
+                pending.extend(map.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => (),
+        }
+    }
+    if let Some(schemas) = document["components"]["schemas"].as_object_mut() {
+        schemas.retain(|name, _| needed.contains(name));
+    }
+}
+
+/// 按本地模块映射的目标 Apifox 模块分批；未映射或单模块无前缀时保持单次上传。
+pub fn upload_batches(config: &Config, export: &Export) -> Result<Vec<UploadBatch>, Error> {
+    let mut groups: std::collections::BTreeMap<Option<u64>, Vec<&openapi::Endpoint>> =
+        std::collections::BTreeMap::new();
+    let mut prefixed = false;
+    for ep in &export.endpoints {
+        let target = config.module_settings.get(&ep.module_path);
+        prefixed |= target.is_some_and(|t| !t.prefix.is_empty());
+        groups
+            .entry(target.and_then(|t| t.apifox_module).or(config.module))
+            .or_default()
+            .push(ep);
+    }
+    if groups.len() <= 1 && !prefixed && groups.keys().next().is_none_or(|t| *t == config.module) {
+        let endpoints: Vec<&openapi::Endpoint> = export.endpoints.iter().collect();
+        return Ok(vec![UploadBatch {
+            config: config.clone(),
+            document: export.document.clone(),
+            label: batch_label(config.module, &endpoints),
+            endpoint_count: endpoints.len(),
+            prefixes: Vec::new(),
+        }]);
+    }
+    let mut batches = Vec::new();
+    for (target, endpoints) in groups {
+        let mut paths = json!({});
+        let mut prefixes = BTreeSet::new();
+        for ep in &endpoints {
+            let prefix = config
+                .module_settings
+                .get(&ep.module_path)
+                .map(|t| t.prefix.as_str())
+                .unwrap_or("");
+            if !prefix.is_empty() {
+                prefixes.insert(prefix.to_owned());
+            }
+            let path = format!("{prefix}{}", ep.path);
+            if paths[&path].is_null() {
+                paths[&path] = json!({});
+            }
+            paths[&path][ep.method.to_lowercase()] = ep.operation.clone();
+        }
+        let mut document = export.document.clone();
+        document["paths"] = paths;
+        prune_unreferenced_schemas(&mut document);
+        let mut batch_config = config.clone();
+        batch_config.module = target;
+        batches.push(UploadBatch {
+            config: batch_config,
+            document,
+            label: batch_label(target, &endpoints),
+            endpoint_count: endpoints.len(),
+            prefixes: prefixes.into_iter().collect(),
+        });
+    }
+    Ok(batches)
+}
+
+fn run_upload_batches(batches: &[UploadBatch], task: Option<&host::Task>) -> Result<String, Error> {
+    if batches.len() == 1 {
+        return apifox::upload(&batches[0].config, &batches[0].document);
+    }
+    let mut done: Vec<String> = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        if task.is_some_and(|t| t.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
+        if let Some(t) = task {
+            t.report(
+                index as u32,
+                Some(batches.len() as u32),
+                Some(&format!("正在上传 {}...", batch.label)),
+            );
+        }
+        match apifox::upload(&batch.config, &batch.document) {
+            Ok(summary) => done.push(format!("{}：{}", batch.label, summary)),
+            Err(error) => {
+                let prior = if done.is_empty() {
+                    String::new()
+                } else {
+                    format!("已完成 {}；", done.join("；"))
+                };
+                return Err(Error::Failed(format!(
+                    "{prior}第 {}/{} 批（{}）同步失败：{error}",
+                    index + 1,
+                    batches.len(),
+                    batch.label
+                )));
+            }
+        }
+    }
+    Ok(done.join("；"))
+}
+
 fn prepare_upload_confirmation(
     ctx: &Invocation,
     export: &Export,
-) -> Result<(Config, String), Error> {
+) -> Result<(Vec<UploadBatch>, String), Error> {
     let (unresolved, blocking): (Vec<&String>, Vec<&String>) = export
         .warnings
         .iter()
@@ -825,6 +968,7 @@ fn prepare_upload_confirmation(
     }
     let config = load_config(ctx)?;
     config.validate()?;
+    let batches = upload_batches(&config, export)?;
     let unresolved_note = if unresolved.is_empty() {
         String::new()
     } else {
@@ -834,8 +978,28 @@ fn prepare_upload_confirmation(
             unresolved[0]
         )
     };
+    let plan_note = if batches.len() > 1 || batches.iter().any(|b| !b.prefixes.is_empty()) {
+        let details: Vec<String> = batches
+            .iter()
+            .map(|b| {
+                let prefix_note = if b.prefixes.is_empty() {
+                    String::new()
+                } else {
+                    format!("，路径前缀 {}", b.prefixes.join("、"))
+                };
+                format!("{}（{} 个接口{prefix_note}）", b.label, b.endpoint_count)
+            })
+            .collect();
+        format!(
+            " 按模块映射分 {} 批同步：{}。",
+            batches.len(),
+            details.join("；")
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
-        "目标服务器：{}。将 {} 个接口及其数据模型同步到项目 {}，目标接口目录 {}，覆盖策略 {}。有 {} 条结构提示，请核对预览；源码未确定的动态字段或泛型保持开放结构。{}是否继续？",
+        "目标服务器：{}。将 {} 个接口及其数据模型同步到项目 {}，目标接口目录 {}，覆盖策略 {}。有 {} 条结构提示，请核对预览；源码未确定的动态字段或泛型保持开放结构。{}{}是否继续？",
         config.server()?,
         export.endpoints.len(),
         config.project_id,
@@ -845,9 +1009,10 @@ fn prepare_upload_confirmation(
             .unwrap_or_else(|| "根目录".into()),
         config.overwrite,
         export.notices.len(),
-        unresolved_note
+        unresolved_note,
+        plan_note
     );
-    Ok((config, body))
+    Ok((batches, body))
 }
 
 fn confirm_upload_with_task(
@@ -857,7 +1022,7 @@ fn confirm_upload_with_task(
     stage: &mut &'static str,
 ) -> Result<Option<String>, Error> {
     *stage = "校验解析结果";
-    let (config, body) = prepare_upload_confirmation(ctx, export)?;
+    let (batches, body) = prepare_upload_confirmation(ctx, export)?;
     if task.is_some_and(|t| t.is_cancelled()) {
         return Err(Error::Cancelled);
     }
@@ -877,7 +1042,7 @@ fn confirm_upload_with_task(
     }
     Ok(Some(format!(
         "同步完成：{}",
-        apifox::upload(&config, &export.document)?
+        run_upload_batches(&batches, task)?
     )))
 }
 fn configure(ctx: &Invocation) -> Result<Option<String>, Error> {
@@ -1432,6 +1597,58 @@ impl Views for ApifoxHelper {
                         let list = apifox::list_projects(&config)?;
                         Ok(json!({"op":"projects","projects":list.projects,"notices":list.notices}))
                     }
+                    "list-modules" => {
+                        let mut config = load_config(ctx)?;
+                        if let Some(address) = v["private_api_url"].as_str() {
+                            config.private_api_url = address.into();
+                        }
+                        if let Some(id) = v["project_id"].as_str() {
+                            config.project_id = id.trim().into();
+                        }
+                        let modules = apifox::list_modules(&config)?;
+                        Ok(json!({"op":"modules","modules":modules}))
+                    }
+                    "save-module-settings" => {
+                        let mut config = load_config(ctx)?;
+                        let map = v["moduleSettings"].as_object().ok_or("缺少模块映射内容")?;
+                        if map.len() > 1000 {
+                            return Err("模块映射超过 1000 条上限".into());
+                        }
+                        let mut settings = std::collections::BTreeMap::new();
+                        for (path, target) in map {
+                            if path.len() > 512 || path.contains(|c: char| c.is_control()) {
+                                return Err("模块路径无效".into());
+                            }
+                            let apifox_module = match &target["apifoxModule"] {
+                                Value::Null => None,
+                                Value::Number(n) => {
+                                    Some(n.as_u64().ok_or("Apifox 模块 ID 必须是非负整数")?)
+                                }
+                                _ => return Err("Apifox 模块 ID 必须是数字或留空".into()),
+                            };
+                            let prefix =
+                                apifox::normalize_prefix(target["prefix"].as_str().unwrap_or(""))?;
+                            if apifox_module.is_none() && prefix.is_empty() {
+                                continue;
+                            }
+                            settings.insert(
+                                path.clone(),
+                                apifox::ModuleTarget {
+                                    apifox_module,
+                                    prefix,
+                                },
+                            );
+                        }
+                        config.module_settings = settings;
+                        host::storage::set(
+                            &key(ctx)?,
+                            &serde_json::to_string(&config)
+                                .map_err(|e| Error::Invalid(e.to_string()))?,
+                        )?;
+                        Ok(
+                            json!({"op":"module-settings-saved","module_settings":config.module_settings}),
+                        )
+                    }
                     "save-config" => {
                         save_config(ctx, &v["config"])?;
                         let mut state = config_state(ctx)?;
@@ -1541,11 +1758,11 @@ impl Views for ApifoxHelper {
                         let export = filter_export(export, &ids)?;
                         if is_upload {
                             stage = "校验解析结果";
-                            let (config, confirm_body) = prepare_upload_confirmation(ctx, &export)?;
+                            let (batches, confirm_body) =
+                                prepare_upload_confirmation(ctx, &export)?;
                             finish_panel_upload(
                                 root.as_deref().unwrap_or_default(),
-                                config,
-                                export.document,
+                                batches,
                                 confirm_body,
                                 &task,
                                 &mut stage,
@@ -1617,10 +1834,10 @@ impl Views for ApifoxHelper {
                             (PendingConfirmKind::Debug { .. }, false) => {
                                 Err(Error::Failed("已取消发送调试请求".into()))
                             }
-                            (PendingConfirmKind::Upload { config, document }, true) => {
+                            (PendingConfirmKind::Upload { batches }, true) => {
                                 let task = host::begin_task("同步到 Apifox", true);
                                 task.report(0, None, Some("正在上传到 Apifox..."));
-                                let summary = apifox::upload(&config, &document)
+                                let summary = run_upload_batches(&batches, Some(&task))
                                     .map_err(|e| cancelled_error("上传 OpenAPI 到 Apifox", e))?;
                                 Ok(json!({
                                     "op": "notice",
@@ -1867,31 +2084,9 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
         }
         paths[&ep.path][ep.method.to_lowercase()] = ep.operation.clone();
     }
+    export.document["paths"] = paths;
     // 只同步所选接口可达的模型，避免改变其他接口使用的模型。
-    let mut needed = BTreeSet::new();
-    let mut pending: Vec<&Value> = vec![&paths];
-    let schemas_map = export.document["components"]["schemas"].as_object();
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                if let Some(name) = map
-                    .get("$ref")
-                    .and_then(Value::as_str)
-                    .and_then(|r| r.strip_prefix("#/components/schemas/"))
-                    && needed.insert(name.to_string())
-                    && let Some(schema) = schemas_map.and_then(|m| m.get(name))
-                {
-                    pending.push(schema);
-                }
-                pending.extend(map.values());
-            }
-            Value::Array(items) => pending.extend(items),
-            _ => (),
-        }
-    }
-    if let Some(schemas) = export.document["components"]["schemas"].as_object_mut() {
-        schemas.retain(|name, _| needed.contains(name));
-    }
+    prune_unreferenced_schemas(&mut export.document);
     if endpoints.len() < total {
         let scoped_warnings: BTreeSet<_> = export
             .endpoints
@@ -1917,7 +2112,6 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
         export.warnings = filtered_warnings.into_iter().collect();
         export.notices = filtered_notices.into_iter().collect();
     }
-    export.document["paths"] = paths;
     export.endpoints = endpoints;
     Ok(export)
 }
@@ -1980,14 +2174,20 @@ mod tests {
             ..Default::default()
         };
         let doc = json!({"openapi": "3.0.3", "paths": {}});
+        let batches = vec![UploadBatch {
+            config,
+            document: doc,
+            label: "默认模块".into(),
+            endpoint_count: 0,
+            prefixes: Vec::new(),
+        }];
 
         // 任务未取消且原生确认返回 Cancelled 时，应降级为侧栏二次确认
         let active_task = host::begin_task("同步到 Apifox", true);
         let mut stage = "发现项目源码";
         let deferred = finish_panel_upload(
             "/project",
-            config.clone(),
-            doc.clone(),
+            batches,
             "确认同步？".into(),
             &active_task,
             &mut stage,
@@ -2004,8 +2204,16 @@ mod tests {
         stage = "发现项目源码";
         let err = finish_panel_upload(
             "/project",
-            config,
-            doc,
+            vec![UploadBatch {
+                config: Config {
+                    project_id: "123".into(),
+                    ..Default::default()
+                },
+                document: json!({"openapi": "3.0.3", "paths": {}}),
+                label: "默认模块".into(),
+                endpoint_count: 0,
+                prefixes: Vec::new(),
+            }],
             "确认同步？".into(),
             &cancelled_task,
             &mut stage,
@@ -2089,8 +2297,13 @@ mod tests {
         let id = store_pending_confirm(
             "/project-a".into(),
             PendingConfirmKind::Upload {
-                config: Box::new(Config::default()),
-                document: json!({"openapi":"3.0.3"}),
+                batches: vec![UploadBatch {
+                    config: Config::default(),
+                    document: json!({"openapi":"3.0.3"}),
+                    label: "默认模块".into(),
+                    endpoint_count: 0,
+                    prefixes: Vec::new(),
+                }],
             },
         );
         assert!(take_pending_confirm("/project-b", &id).is_none());

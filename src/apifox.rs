@@ -3,6 +3,13 @@ use openidea_plugin::{Error, HttpRequest, host};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ModuleTarget {
+    pub apifox_module: Option<u64>,
+    pub prefix: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -19,6 +26,8 @@ pub struct Config {
     pub base_url: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub module_urls: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub module_settings: std::collections::BTreeMap<String, ModuleTarget>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub global_headers: String,
 }
@@ -37,6 +46,7 @@ impl Default for Config {
             title: "API 文档".into(),
             base_url: "http://localhost:8080".into(),
             module_urls: Default::default(),
+            module_settings: Default::default(),
             global_headers: String::new(),
         }
     }
@@ -82,9 +92,35 @@ impl Config {
             self.schema_folder = None;
             self.branch = None;
             self.module = None;
+            // Apifox 模块 ID 属于远端项目；路径前缀描述本地服务路由，保留。
+            for target in self.module_settings.values_mut() {
+                target.apifox_module = None;
+            }
+            self.module_settings
+                .retain(|_, target| !target.prefix.is_empty());
         }
         self.project_id = id.into();
     }
+}
+
+/// 归一化上传路径前缀：补前导斜杠、去尾部斜杠；拒绝空白、查询/片段与密钥占位符。
+pub fn normalize_prefix(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains(|c: char| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['?', '#', '\\', '"', '<', '>'])
+        || trimmed.contains("{{")
+    {
+        return Err("路径前缀不能包含空白、查询参数、片段或模板占位符".into());
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    Ok(with_slash.trim_end_matches('/').to_owned())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -236,6 +272,61 @@ pub fn list_projects(config: &Config) -> Result<ProjectList, Error> {
     }
     Ok(ProjectList { projects, notices })
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteModule {
+    pub id: String,
+    pub name: String,
+}
+
+/// 协议来源：Apifox 客户端与第三方 MCP 实现使用的私有接口，非公开 API 文档。
+pub fn module_list_request(config: &Config) -> Result<HttpRequest, Error> {
+    let base = config.server()?;
+    if config.project_id.is_empty() || !config.project_id.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("请先配置有效的 Apifox 项目 ID，再获取模块列表".into());
+    }
+    Ok(HttpRequest {
+        timeout_ms: Some(30_000),
+        ..HttpRequest::get(&format!(
+            "{base}/api/v1/projects/{}/modules?locale=zh-CN",
+            config.project_id
+        ))
+        .header("X-Apifox-Version", "2024-03-28")
+        .header("X-Apifox-Api-Version", "2024-03-28")
+        .header("Authorization", &config.authorization())
+        .header("Accept", "application/json")
+    })
+}
+pub fn parse_modules(status: u16, body: &str) -> Result<Vec<RemoteModule>, Error> {
+    let mut modules = std::collections::BTreeMap::new();
+    for item in list_data(status, body)? {
+        let id = remote_id(&item["id"]).ok_or("Apifox 模块 ID 格式无效")?;
+        let name = required_name(&item["name"]).ok_or("Apifox 模块名称格式无效")?;
+        let module = RemoteModule {
+            id: id.clone(),
+            name,
+        };
+        if modules.get(&id).is_some_and(|old| old != &module) {
+            return Err("Apifox 返回了冲突的模块数据，请重试".into());
+        }
+        modules.insert(id, module);
+    }
+    let mut modules: Vec<RemoteModule> = modules.into_values().collect();
+    modules.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    Ok(modules)
+}
+pub fn list_modules(config: &Config) -> Result<Vec<RemoteModule>, Error> {
+    let request = module_list_request(config)?;
+    if !host::secret_is_set(config.token_name()) {
+        return Err(format!(
+            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取模块列表",
+            config.token_name()
+        )
+        .into());
+    }
+    let response = host::fetch(&request)?;
+    parse_modules(response.status, &response.text())
+}
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
         self.server()?;
@@ -251,6 +342,11 @@ impl Config {
         .contains(&self.overwrite.as_str())
         {
             return Err("无效的覆盖策略".into());
+        }
+        for target in self.module_settings.values() {
+            if normalize_prefix(&target.prefix)? != target.prefix {
+                return Err("模块路径前缀格式无效，请重新保存模块映射".into());
+            }
         }
         self.validate_headers()
     }

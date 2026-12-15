@@ -714,6 +714,47 @@
         margin: 2px 0 0;
         font-size: 11px;
       }
+      .config-modules {
+        display: grid;
+        gap: 6px;
+        padding: 8px;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: var(--surface);
+      }
+      .config-modules-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .config-modules .hint {
+        margin: 0;
+        font-size: 11px;
+      }
+      .module-row {
+        display: grid;
+        gap: 4px;
+        padding: 6px 0;
+        border-top: 1px solid var(--line);
+      }
+      .module-row-name {
+        font-size: 12px;
+        word-break: break-all;
+      }
+      .module-row-controls {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 6px;
+      }
+      .module-row-controls input,
+      .module-row-controls select {
+        min-width: 0;
+      }
+      .module-manual-id {
+        grid-column: 1 / -1;
+      }
       @media (min-width: 300px) {
         #settings .config-row,
         #settings .project-field,
@@ -936,8 +977,23 @@
           >模块 ID<input
             placeholder="留空为默认模块"
             id="module"
-            inputmode="numeric" /></label
-        ><label class="config-row"
+            inputmode="numeric"
+        /></label>
+        <div class="config-modules">
+          <div class="config-modules-head">
+            <span>模块映射</span
+            ><button id="load-modules" type="button">获取 Apifox 模块</button>
+          </div>
+          <p class="hint">
+            按本地模块选择目标 Apifox
+            模块并设置路径前缀；上传时前缀拼接到接口路径前方。未设置的模块使用上方「模块
+            ID」。
+          </p>
+          <p id="module-mapping-status" class="hint" role="status"></p>
+          <div id="module-rows"></div>
+          <button id="save-module-settings" type="button">保存模块映射</button>
+        </div>
+        <label class="config-row"
           >已有文档的处理<select id="overwrite">
             <option value="AUTO_MERGE">自动合并</option>
             <option value="OVERWRITE_EXISTING">覆盖</option>
@@ -1170,6 +1226,9 @@
         busy = false,
         expanded = new Set(["root"]),
         treeSearch = "";
+      let remoteModules = [],
+        modulesKey = "",
+        moduleListMessage = "";
       const text = (tag, value, cls) => {
         const n = document.createElement(tag);
         n.textContent = value;
@@ -1285,6 +1344,7 @@
           `${cached ? "已恢复上次扫描，" : ""}识别到 ${result.endpoints.length} 个接口，${warningSummary || "0 条错误"}，${(result.notices || []).length} 条结构提示。`,
           blockingCount > 0,
         );
+        renderModuleRows();
       }
       function restoreSnapshot(state) {
         const snapshot = state.snapshot;
@@ -1365,6 +1425,8 @@
           "save-config",
           "save-debug",
           "load-projects",
+          "load-modules",
+          "save-module-settings",
           "private_api_url",
           "token-input",
           "save-token",
@@ -1474,6 +1536,9 @@
         filteredProjects = [];
         projectsLoaded = false;
         projectListMessage = "";
+        remoteModules = [];
+        modulesKey = "";
+        moduleListMessage = "";
         $("project-filter").value = "";
         result = null;
         scannedAtMs = null;
@@ -1502,6 +1567,7 @@
         $("settings-toggle").setAttribute("aria-expanded", "false");
         document.querySelector('[data-tab="model"]').click();
         diagnostics({});
+        renderModuleRows();
         viewList(false);
         counts();
         status(
@@ -1545,6 +1611,7 @@
             $(id).value = value;
         }
         viewList(false);
+        renderModuleRows();
         if (result) {
           const index = result.endpoints.findIndex(
             (e) => "endpoint:" + e.operation.operationId === activeKey,
@@ -2673,6 +2740,7 @@
         $("project-change-status").classList.add("hidden");
         projectCaption();
         renderProjects();
+        renderModuleRows();
         if (v.message) status(v.message);
         if (
           !$("project-picker").classList.contains("hidden") &&
@@ -2754,6 +2822,135 @@
             ? config.team_name || ""
             : "");
         send({ op: "save-config", config: next });
+      };
+      function localModuleList() {
+        const modules = new Map();
+        for (const e of result?.endpoints || []) {
+          const identity = endpointIdentity(e);
+          if (!modules.has(identity.modulePath))
+            modules.set(identity.modulePath, identity.module);
+        }
+        for (const path of Object.keys(config.module_settings || {})) {
+          if (!modules.has(path))
+            modules.set(path, path.split("/").pop() || "根项目");
+        }
+        return [...modules.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      }
+      function currentModulesKey() {
+        return (
+          $("private_api_url").value.trim() + "|" + $("project_id").value.trim()
+        );
+      }
+      function renderModuleRows() {
+        const container = $("module-rows");
+        container.replaceChildren();
+        $("module-mapping-status").textContent = moduleListMessage;
+        const modules = localModuleList();
+        if (!modules.length) {
+          container.append(
+            text(
+              "p",
+              "扫描接口后列出本地模块，再为每个模块选择目标与前缀。",
+              "hint",
+            ),
+          );
+          return;
+        }
+        // 模块列表属于特定服务器与项目；切换后旧列表不再作为选项。
+        const options = modulesKey === currentModulesKey() ? remoteModules : [];
+        for (const [path, name] of modules) {
+          const saved = (config.module_settings || {})[path] || {};
+          const savedId = saved.apifox_module ?? null;
+          const row = document.createElement("div");
+          row.className = "module-row";
+          row.dataset.modulePath = path;
+          row.append(
+            text(
+              "div",
+              path ? `${name}（${path}）` : `${name}（根项目）`,
+              "module-row-name",
+            ),
+          );
+          const controls = document.createElement("div");
+          controls.className = "module-row-controls";
+          const select = document.createElement("select");
+          select.className = "module-target";
+          select.setAttribute("aria-label", `${name} 的目标 Apifox 模块`);
+          const defaultOption = text("option", "默认（跟随模块 ID）");
+          defaultOption.value = "";
+          select.append(defaultOption);
+          for (const m of options) {
+            const option = text("option", `${m.name}（ID ${m.id}）`);
+            option.value = m.id;
+            select.append(option);
+          }
+          if (
+            savedId !== null &&
+            !options.some((m) => m.id === String(savedId))
+          ) {
+            const option = text("option", `模块 ${savedId}`);
+            option.value = String(savedId);
+            select.append(option);
+          }
+          const manualOption = text("option", "手动填写 ID…");
+          manualOption.value = "manual";
+          select.append(manualOption);
+          select.value = savedId === null ? "" : String(savedId);
+          const prefix = document.createElement("input");
+          prefix.className = "module-prefix";
+          prefix.placeholder = "路径前缀，如 /admin（可选）";
+          prefix.value = saved.prefix || "";
+          prefix.setAttribute("aria-label", `${name} 的上传路径前缀`);
+          const manualInput = document.createElement("input");
+          manualInput.className = "module-manual-id hidden";
+          manualInput.inputMode = "numeric";
+          manualInput.placeholder = "Apifox 模块 ID";
+          manualInput.setAttribute("aria-label", `${name} 的 Apifox 模块 ID`);
+          select.addEventListener("change", () => {
+            configDirty = true;
+            manualInput.classList.toggle("hidden", select.value !== "manual");
+            if (select.value === "manual") manualInput.focus();
+          });
+          for (const el of [manualInput, prefix])
+            el.addEventListener("input", () => (configDirty = true));
+          controls.append(select, prefix, manualInput);
+          row.append(controls);
+          container.append(row);
+        }
+      }
+      $("load-modules").onclick = () => {
+        if (busy) return;
+        moduleListMessage = "";
+        send({
+          op: "list-modules",
+          private_api_url: $("private_api_url").value.trim(),
+          project_id: $("project_id").value.trim(),
+        });
+      };
+      $("save-module-settings").onclick = () => {
+        if (busy) return;
+        const moduleSettings = {};
+        for (const row of $("module-rows").querySelectorAll(".module-row")) {
+          const select = row.querySelector(".module-target");
+          const manualInput = row.querySelector(".module-manual-id");
+          let apifoxModule = null;
+          if (select.value === "manual") {
+            const id = manualInput.value.trim();
+            if (!/^\d+$/.test(id)) {
+              status("手动填写的 Apifox 模块 ID 必须是数字", true);
+              manualInput.focus();
+              return;
+            }
+            apifoxModule = Number(id);
+          } else if (select.value) {
+            apifoxModule = Number(select.value);
+          }
+          moduleSettings[row.dataset.modulePath] = {
+            apifoxModule,
+            prefix: row.querySelector(".module-prefix").value.trim(),
+          };
+        }
+        send({ op: "save-module-settings", moduleSettings });
       };
       function projectCaption() {
         const id = $("project_id").value.trim(),
@@ -3256,6 +3453,18 @@
           projectListMessage = v.notices?.join(" ") || "";
           renderProjects();
           projectCaption();
+        } else if (v.op === "modules") {
+          remoteModules = v.modules;
+          modulesKey = currentModulesKey();
+          moduleListMessage = v.modules.length
+            ? ""
+            : "该项目暂无可选模块，将使用默认模块。";
+          renderModuleRows();
+          status("Apifox 模块列表已加载，可为各本地模块选择目标");
+        } else if (v.op === "module-settings-saved") {
+          config.module_settings = v.module_settings;
+          renderModuleRows();
+          status("模块映射已保存，上传时按模块选择目标并拼接路径前缀");
         } else if (v.op === "scan") {
           renderScan(v.export, v.scannedAtMs, v.snapshotSaved === true, false);
           if (v.snapshotError)
@@ -3277,6 +3486,10 @@
           if (action === "list-projects") {
             projectListMessage = v.message;
             renderProjects();
+          }
+          if (action === "list-modules") {
+            moduleListMessage = v.message;
+            renderModuleRows();
           }
         } else if (v.op === "notice") {
           const effectiveAction =
