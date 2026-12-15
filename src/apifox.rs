@@ -3,6 +3,63 @@ use openidea_plugin::{Error, HttpRequest, host};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+fn deserialize_module_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|id| Some(id.to_string()))
+            .ok_or_else(|| serde::de::Error::custom("Apifox 模块 ID 必须是非负整数")),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.bytes().all(|b| b.is_ascii_digit()) && trimmed.parse::<u64>().is_ok()
+            {
+                Ok(Some(trimmed.to_owned()))
+            } else {
+                Err(serde::de::Error::custom("Apifox 模块 ID 必须是非负整数"))
+            }
+        }
+        _ => Err(serde::de::Error::custom("Apifox 模块 ID 必须是数字或留空")),
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ModuleTarget {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_module_id"
+    )]
+    pub apifox_module: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+}
+
+impl ModuleTarget {
+    pub fn module_id(&self) -> Result<Option<u64>, Error> {
+        match self.apifox_module.as_deref() {
+            None | Some("") => Ok(None),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("Apifox 模块 ID 必须是非负整数".into());
+                }
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| Error::Invalid("Apifox 模块 ID 超出范围或格式无效".into()))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -19,6 +76,8 @@ pub struct Config {
     pub base_url: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub module_urls: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub module_settings: std::collections::BTreeMap<String, ModuleTarget>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub global_headers: String,
 }
@@ -37,6 +96,7 @@ impl Default for Config {
             title: "API 文档".into(),
             base_url: "http://localhost:8080".into(),
             module_urls: Default::default(),
+            module_settings: Default::default(),
             global_headers: String::new(),
         }
     }
@@ -72,6 +132,14 @@ impl Config {
     fn authorization(&self) -> String {
         format!("Bearer {{{{secret:{}}}}}", self.token_name())
     }
+    /// 切换远端项目或服务器时清理远端模块映射，保留本地路径前缀。
+    pub fn clear_remote_module_targets(&mut self) {
+        for target in self.module_settings.values_mut() {
+            target.apifox_module = None;
+        }
+        self.module_settings
+            .retain(|_, target| !target.prefix.is_empty());
+    }
     /// 切换远端项目时清理其关联标识，同一项目保留已有配置。
     pub fn set_project_id(&mut self, id: &str) {
         let id = id.trim();
@@ -82,9 +150,34 @@ impl Config {
             self.schema_folder = None;
             self.branch = None;
             self.module = None;
+            self.clear_remote_module_targets();
         }
         self.project_id = id.into();
     }
+}
+
+/// 归一化上传路径前缀：补前导斜杠、去尾部斜杠；拒绝空白、查询/片段、连续斜杠与模板占位符。
+pub fn normalize_prefix(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains(|c: char| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['?', '#', '\\', '"', '<', '>'])
+        || trimmed.contains("{{")
+        || trimmed.contains("${")
+        || trimmed.contains("#{")
+    {
+        return Err("路径前缀不能包含空白、查询参数、片段或模板占位符".into());
+    }
+    let body = trimmed.trim_matches('/');
+    if body.is_empty() {
+        return Ok(String::new());
+    }
+    if body.contains("//") {
+        return Err("路径前缀不能包含连续斜杠".into());
+    }
+    Ok(format!("/{body}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,34 +211,50 @@ pub fn project_list_request(config: &Config, teams: bool) -> Result<HttpRequest,
         .header("Accept", "application/json")
     })
 }
-fn list_data(status: u16, body: &str) -> Result<Vec<Value>, Error> {
+fn list_data_for(
+    status: u16,
+    body: &str,
+    resource: &str,
+    manual_hint: &str,
+) -> Result<Vec<Value>, Error> {
     match status {
         200..=299 => (),
         401 => return Err("Apifox 令牌无效或已过期，请更新插件密钥后重试".into()),
-        403 => return Err("Apifox 拒绝访问项目列表，请检查账号和令牌权限".into()),
-        429 => return Err("Apifox 项目查询过于频繁，请稍后重试".into()),
+        403 => return Err(format!("Apifox 拒绝访问{resource}列表，请检查账号和令牌权限").into()),
+        404 => {
+            return Err(format!(
+                "Apifox 未找到对应的{resource}列表，请检查项目 ID 或{manual_hint}"
+            )
+            .into());
+        }
+        429 => return Err(format!("Apifox {resource}查询过于频繁，请稍后重试").into()),
         _ => {
-            return Err(
-                format!("Apifox 项目查询返回 HTTP {status}，请稍后重试或手动填写项目 ID").into(),
-            );
+            return Err(format!(
+                "Apifox {resource}查询返回 HTTP {status}，请稍后重试或{manual_hint}"
+            )
+            .into());
         }
     }
     let v: Value = serde_json::from_str(body)
-        .map_err(|_| Error::Invalid("Apifox 项目列表返回非 JSON 数据".into()))?;
+        .map_err(|_| Error::Invalid(format!("Apifox {resource}列表返回非 JSON 数据")))?;
     if v.get("success") == Some(&Value::Bool(false))
         || v.get("errorCode")
             .is_some_and(|code| !code.is_null() && code != &json!(0) && code != &json!("0"))
     {
-        return Err("Apifox 未能返回可用项目列表，请检查令牌权限或稍后重试".into());
+        return Err(format!("Apifox 未能返回可用{resource}列表，请检查令牌权限或稍后重试").into());
     }
-    let items = v
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::Invalid("Apifox 项目列表结构已变化，暂时请手动填写项目 ID".into()))?;
+    let items = v.get("data").and_then(Value::as_array).ok_or_else(|| {
+        Error::Invalid(format!(
+            "Apifox {resource}列表结构已变化，暂时请{manual_hint}"
+        ))
+    })?;
     if items.len() > 20_000 {
-        return Err("Apifox 项目列表超过展示上限".into());
+        return Err(format!("Apifox {resource}列表超过展示上限").into());
     }
     Ok(items.clone())
+}
+fn list_data(status: u16, body: &str) -> Result<Vec<Value>, Error> {
+    list_data_for(status, body, "项目", "手动填写项目 ID")
 }
 fn remote_id(value: &Value) -> Option<String> {
     value.as_u64().map(|n| n.to_string()).or_else(|| {
@@ -236,6 +345,68 @@ pub fn list_projects(config: &Config) -> Result<ProjectList, Error> {
     }
     Ok(ProjectList { projects, notices })
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteModule {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// 协议来源：本地官方 ApifoxHelper 2.1.2-262 VerifyRequest.getBranchAndVersionAndModelByProjectId 字节码。
+pub fn module_list_request(config: &Config) -> Result<HttpRequest, Error> {
+    let base = config.server()?;
+    if config.project_id.is_empty() || !config.project_id.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("请先配置有效的 Apifox 项目 ID，再获取模块列表".into());
+    }
+    Ok(HttpRequest {
+        timeout_ms: Some(30_000),
+        ..HttpRequest::get(&format!(
+            "{base}/api/v1/projects/{}/modules",
+            config.project_id
+        ))
+        .header("Authorization", &config.authorization())
+        .header("X-Project-Id", &config.project_id)
+        .header("X-Client-Version", "2.7.17")
+        .header("Accept", "application/json")
+    })
+}
+
+pub fn parse_modules(status: u16, body: &str) -> Result<Vec<RemoteModule>, Error> {
+    let mut modules = std::collections::BTreeMap::new();
+    for item in list_data_for(status, body, "模块", "手动填写模块 ID")? {
+        let id = remote_id(&item["id"]).ok_or("Apifox 模块 ID 格式无效")?;
+        let name = required_name(&item["name"]).ok_or("Apifox 模块名称格式无效")?;
+        let is_default = item.get("type").and_then(Value::as_str) == Some("DEFAULT");
+        let module = RemoteModule {
+            id: id.clone(),
+            name,
+            is_default,
+        };
+        if modules.get(&id).is_some_and(|old| old != &module) {
+            return Err("Apifox 返回了冲突的模块数据，请重试".into());
+        }
+        modules.insert(id, module);
+    }
+    let mut modules: Vec<RemoteModule> = modules.into_values().collect();
+    modules.sort_by(|a, b| (!a.is_default, &a.name, &a.id).cmp(&(!b.is_default, &b.name, &b.id)));
+    Ok(modules)
+}
+
+pub fn list_modules(config: &Config) -> Result<Vec<RemoteModule>, Error> {
+    let request = module_list_request(config)?;
+    if !host::secret_is_set(config.token_name()) {
+        return Err(format!(
+            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取模块列表",
+            config.token_name()
+        )
+        .into());
+    }
+    let response = host::fetch(&request)?;
+    parse_modules(response.status, &response.text())
+}
+
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
         self.server()?;
@@ -251,6 +422,18 @@ impl Config {
         .contains(&self.overwrite.as_str())
         {
             return Err("无效的覆盖策略".into());
+        }
+        if self.module_settings.len() > 1000 {
+            return Err("模块映射超过 1000 条上限".into());
+        }
+        for (path, target) in &self.module_settings {
+            if path.len() > 512 || path.contains(|c: char| c.is_control()) {
+                return Err("模块路径无效".into());
+            }
+            target.module_id()?;
+            if normalize_prefix(&target.prefix)? != target.prefix {
+                return Err("模块路径前缀格式无效，请重新保存配置".into());
+            }
         }
         self.validate_headers()
     }

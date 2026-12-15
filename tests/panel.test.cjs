@@ -1853,3 +1853,197 @@ test("宿主原生确认不可用时展示侧栏确认卡片，确认、取消�
   assert.equal(p.$("confirm-box").classList.contains("hidden"), true);
   p.window.close();
 });
+
+function moduleExport() {
+  const value = JSON.parse(JSON.stringify(exp));
+  value.endpoints[0].module = "svc-a";
+  value.endpoints[0].module_path = "svc-a";
+  const second = JSON.parse(JSON.stringify(value.endpoints[0]));
+  second.path = "/orders";
+  second.module = "svc-b";
+  second.module_path = "svc-b";
+  second.operation.operationId = "stable-orders-get";
+  value.endpoints.push(second);
+  value.rule_prefixes = { "svc-a": "/shop" };
+  return value;
+}
+
+test("扫描后按本地模块渲染映射行，统一由保存项目配置保存且保留 64 位字符串 ID", () => {
+  const p = panel(localState("/project", "42"));
+  p.reply({ op: "scan", export: moduleExport() });
+  const rows = () => p.$("module-rows").querySelectorAll(".module-row");
+  assert.equal(rows().length, 2);
+  assert.equal(rows()[0].dataset.modulePath, "svc-a");
+  assert.match(
+    rows()[0].querySelector(".module-prefix").placeholder,
+    /留空沿用配置：\/shop/,
+  );
+  p.$("load-modules").click();
+  assert.deepEqual(p.sent.at(-1), {
+    op: "list-modules",
+    private_api_url: "",
+    project_id: "42",
+  });
+  p.reply({
+    op: "modules",
+    modules: [
+      { id: "11", name: "用户", is_default: true },
+      { id: "22", name: "订单", is_default: false },
+    ],
+  });
+  const selectA = rows()[0].querySelector(".module-target");
+  assert.ok(
+    [...selectA.options].some(
+      (o) => o.value === "11" && o.textContent.includes("用户（默认"),
+    ),
+  );
+  selectA.value = "11";
+  selectA.dispatchEvent(new p.window.Event("change"));
+  const prefixA = rows()[0].querySelector(".module-prefix");
+  prefixA.value = "/gw-a";
+  prefixA.dispatchEvent(new p.window.Event("input"));
+
+  const selectB = rows()[1].querySelector(".module-target");
+  selectB.value = "manual";
+  selectB.dispatchEvent(new p.window.Event("change"));
+  const manualB = rows()[1].querySelector(".module-manual-id");
+  assert.equal(manualB.classList.contains("hidden"), false);
+  manualB.value = "9007199254740993";
+  manualB.dispatchEvent(new p.window.Event("input"));
+
+  p.$("save-config").click();
+  const savedReq = p.sent.at(-1);
+  assert.equal(savedReq.op, "save-config");
+  assert.deepEqual(savedReq.config.module_settings, {
+    "svc-a": { apifox_module: "11", prefix: "/gw-a" },
+    "svc-b": { apifox_module: "9007199254740993", prefix: "" },
+  });
+  p.reply({
+    op: "config",
+    saved: true,
+    config: {
+      ...localState("/project", "42").config,
+      module_settings: savedReq.config.module_settings,
+    },
+  });
+  assert.equal(rows()[0].querySelector(".module-target").value, "11");
+  assert.equal(rows()[0].querySelector(".module-prefix").value, "/gw-a");
+  assert.equal(
+    rows()[1].querySelector(".module-target").value,
+    "9007199254740993",
+  );
+  p.window.close();
+});
+
+test("拉取模块列表成功或失败均保留未保存映射草稿，手动 ID 非数字阻止保存", () => {
+  const p = panel(localState("/project", "42"));
+  p.reply({ op: "scan", export: moduleExport() });
+  const row0 = () => p.$("module-rows").querySelectorAll(".module-row")[0];
+  row0().querySelector(".module-prefix").value = "/draft-prefix";
+  row0()
+    .querySelector(".module-prefix")
+    .dispatchEvent(new p.window.Event("input"));
+  row0().querySelector(".module-target").value = "manual";
+  row0()
+    .querySelector(".module-target")
+    .dispatchEvent(new p.window.Event("change"));
+  row0().querySelector(".module-manual-id").value = "abc";
+  row0()
+    .querySelector(".module-manual-id")
+    .dispatchEvent(new p.window.Event("input"));
+
+  p.$("load-modules").click();
+  p.reply({ op: "error", message: "未设置访问令牌（apifox_token）" });
+  assert.match(p.$("module-mapping-status").textContent, /未设置访问令牌/);
+  assert.equal(row0().querySelector(".module-prefix").value, "/draft-prefix");
+  assert.equal(row0().querySelector(".module-target").value, "manual");
+  assert.equal(row0().querySelector(".module-manual-id").value, "abc");
+
+  p.$("load-modules").click();
+  p.reply({ op: "modules", modules: [] });
+  assert.match(p.$("module-mapping-status").textContent, /暂无可选模块/);
+  assert.equal(row0().querySelector(".module-prefix").value, "/draft-prefix");
+  assert.equal(row0().querySelector(".module-manual-id").value, "abc");
+
+  const sentCount = p.sent.length;
+  p.$("save-config").click();
+  assert.equal(p.sent.length, sentCount);
+  assert.match(p.$("status").textContent, /必须是数字/);
+  p.window.close();
+});
+
+test("切换远端项目/服务器/令牌即时清理远端模块选项与选择，并保留本地前缀", () => {
+  const state = localState("/A", "42");
+  state.config.module_settings = {
+    "svc-a": { apifox_module: "11", prefix: "/gw-a" },
+    "svc-b": { apifox_module: "22", prefix: "" },
+  };
+  const p = panel(state);
+  p.reply({ op: "scan", export: moduleExport() });
+  p.$("load-modules").click();
+  p.reply({
+    op: "modules",
+    modules: [{ id: "11", name: "用户", is_default: true }],
+  });
+
+  // 切换远端项目后，旧模块下拉和已选模块 ID 清空（即使前缀为空也不回退复活），本地前缀保留
+  p.$("project_id").value = "99";
+  p.$("project_id").dispatchEvent(new p.window.Event("input"));
+  const rowA = () => p.$("module-rows").querySelectorAll(".module-row")[0];
+  const rowB = () => p.$("module-rows").querySelectorAll(".module-row")[1];
+  assert.equal(rowA().querySelector(".module-target").value, "");
+  assert.equal(rowA().querySelector(".module-prefix").value, "/gw-a");
+  assert.equal(rowB().querySelector(".module-target").value, "");
+  assert.deepEqual(
+    [...rowA().querySelector(".module-target").options].map((o) => o.value),
+    ["", "manual"],
+  );
+
+  // 切换本地项目再切回时保留未保存草稿
+  changeLocalProject(p, localState("/B", "8002"));
+  assert.match(p.$("module-rows").textContent, /扫描接口后列出本地模块/);
+  changeLocalProject(p, state);
+  assert.equal(rowA().querySelector(".module-prefix").value, "/gw-a");
+  assert.equal(rowB().querySelector(".module-target").value, "");
+
+  // 令牌变更也清空旧远端模块列表
+  p.$("load-modules").click();
+  p.reply({
+    op: "modules",
+    modules: [{ id: "22", name: "订单", is_default: false }],
+  });
+  p.$("token-input").value = "APS-new";
+  p.$("save-token").click();
+  p.reply({
+    op: "token-updated",
+    tokenSet: true,
+    privateTokenSet: false,
+    message: "已保存",
+  });
+  assert.deepEqual(
+    [...rowA().querySelector(".module-target").options].map((o) => o.value),
+    ["", "manual"],
+  );
+  p.window.close();
+});
+
+test("手动将已保存的模块映射清空为默认后，刷新模块列表不会恢复旧值", () => {
+  const state = localState("/project", "42");
+  state.config.module_settings = {
+    "svc-a": { apifox_module: "11", prefix: "" },
+  };
+  const p = panel(state);
+  p.reply({ op: "scan", export: moduleExport() });
+  const rowA = () => p.$("module-rows").querySelectorAll(".module-row")[0];
+  const selectA = rowA().querySelector(".module-target");
+  assert.equal(selectA.value, "11");
+  selectA.value = "";
+  selectA.dispatchEvent(new p.window.Event("change"));
+  p.$("load-modules").click();
+  p.reply({
+    op: "modules",
+    modules: [{ id: "11", name: "用户", is_default: true }],
+  });
+  assert.equal(rowA().querySelector(".module-target").value, "");
+  p.window.close();
+});

@@ -40,7 +40,7 @@ Hutool Tree 保留 ID 泛型、递归 children 和开放的动态字段。可识
 - Jackson 自定义序列化器、计算型 getter、多态与视图（已支持类级 `@JsonNaming`、`@JsonIgnoreProperties` 与枚举 `@JsonValue`）。
 - Swagger 全部结构覆盖注解、原插件的完整高级规则和脚本。
 - 完整 Spring profile / 环境变量 / 远端配置绑定。
-- 独立数据模型导出、私有部署 Apifox 地址、目录/分支/模块在线选择。
+- 独立数据模型导出、目录/分支在线选择（模块已支持在线拉取选择，目录与分支仍需手动填写 ID）。
 - 文件二进制上传调试、Cookie 会话、前后置脚本和自动重试。
 
 找不到业务类型时不会套用默认 code/msg/data 等结构，会报告未解析类型。原始泛型未提供 T、Map 动态键或 Tree 动态字段等使用开放结构并提示；应先检查预览再同步。

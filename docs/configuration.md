@@ -11,12 +11,22 @@
 | 同步项目 | 从账号项目列表选择，或手动输入项目 ID |
 | 接口目录 / 模型目录 ID | 留空为项目根目录 |
 | 分支 / 模块 ID | 留空为主分支和默认模块 |
+| 模块映射 | 按本地模块选择目标 Apifox 模块并设置上传路径前缀，见下文 |
 | 已有文档处理 | AUTO_MERGE、OVERWRITE_EXISTING、KEEP_EXISTING、CREATE_NEW |
 | 文档标题 | OpenAPI info.title |
 
-项目选择器首次打开自动查询，后续复用当前页面的列表。刷新、搜索、取消不会更改目标；选中后仍需保存。切换到其他项目会清空关联目录、分支和模块 ID，同一项目保留原配置。
+项目选择器首次打开自动查询，后续复用当前页面的列表。刷新、搜索、取消不会更改目标；选中后仍需保存。切换到其他项目或服务器会清空关联目录、分支、模块 ID 和模块映射中的 Apifox 模块选择，同一项目保留原配置；模块映射的本地路径前缀描述本地服务路由，切换项目后保留。
 
-查询失败时保留原 ID，可重试或手动填写。团队名称暂时无法加载时按团队 ID 显示并提示。接口目录、分支和模块仍需手动填写。
+查询失败时保留原 ID，可重试或手动填写。团队名称暂时无法加载时按团队 ID 显示并提示。接口目录和分支仍需手动填写；模块列表可点击「获取 Apifox 模块」在线拉取，失败时同样支持手动填写 ID。
+
+## 模块映射与路径前缀
+
+扫描接口后，**Apifox 设置** 的模块映射区按本地模块（Maven/Gradle 模块，根项目显示为“根项目”）列出映射行，与上方配置一起点击 **保存项目配置** 生效：
+
+- **目标 Apifox 模块**：点击 **获取 Apifox 模块** 从当前同步服务器和项目拉取模块列表供选择（自动标记默认模块），也可 **手动填写 ID**；留空跟随上方“模块 ID”（默认模块）。模块列表属于特定服务器与项目，切换后旧列表不再作为选项；已保存但不在列表中的 ID 仍会显示。
+- **路径前缀**：上传时拼接到该模块接口路径前方，如前缀 `/shop` 使 `/users` 上传为 `/shop/users`。自动补前导斜杠、去尾部斜杠；拒绝空白、查询参数、片段、连续斜杠和模板占位符。若本地模块目录或根目录的 `.apifox-helper.properties` 已配置静态 `class.prefix.path`，输入框会以占位提示展示；侧栏填写非空前缀时优先覆盖 `.apifox-helper.properties`（不叠加）。前缀只影响上传到 Apifox 的路径，不改变本地预览、调试和导出。
+
+配置模块映射或路径前缀后，上传按目标 Apifox 模块分批：映射到同一模块的本地模块合并为一批，每批只包含该批接口及其引用的数据模型，确认弹窗会列出分批计划与生效前缀。若同一批次内拼接前缀后出现相同 HTTP 方法和路径的冲突，会阻止上传并提示调整；未设置映射和前缀时保持单次上传。某批失败时会提示已完成的批次和失败批次，已上传的批次不会回滚。
 
 ## 调试设置
 
@@ -101,23 +111,23 @@ sse:
 
 ## 旧规则
 
-有限兼容 `.apifox-helper.properties`：
+有限兼容根目录及各子模块目录下的 `.apifox-helper.properties`（子模块配置就近覆盖根目录）：
 
 ```properties
 param.ignore=@org.springframework.web.bind.annotation.RequestAttribute
 field.ignore=@example.InternalField
 method.ignore=@example.InternalApi
+class.prefix.path=/shop
 ```
 
-只解释上述注解忽略规则，不执行 Groovy / JavaScript 等脚本；其他规则给出提示。RequestAttribute 等常见服务端参数已有内置忽略处理。
+只解释上述注解忽略规则以及静态字面量形式的 `class.prefix.path`（上传时拼接到对应模块接口路径前方，侧栏同名模块的自定义前缀优先覆盖），不执行 Groovy / JavaScript、`${...}` 或 `@注解#属性` 等表达式；其他规则给出提示。RequestAttribute 等常见服务端参数已有内置忽略处理。
 
 ## 项目列表查询协议
 
-项目查询、团队查询和 OpenAPI 导入使用同一个同步服务器，默认 `https://api.apifox.com`。私有化实例需支持对应接口；项目列表不可用时可手填项目 ID。查询协议依据官方 ApifoxHelper 2.1.2-262 安装包的资源配置，以及 VerifyRequest 的 javap 字节码反汇编核对，**不是原始源码**：
+项目查询、团队查询、模块查询和 OpenAPI 导入使用同一个同步服务器，默认 `https://api.apifox.com`。私有化实例需支持对应接口；列表不可用时可手填 ID。查询协议依据官方 ApifoxHelper 2.1.2-262 安装包的资源配置，以及 VerifyRequest 的 javap 字节码反汇编核对，**不是原始源码**：
 
-- GET /api/v1/user-projects；响应 data 数组含 id、name、teamId、type。
-- GET /api/v1/user-teams?locale=zh-CN；响应 data 数组含 id、name。
-- 请求头 X-Apifox-Version: 2024-03-28，Authorization 使用宿主令牌占位符。
-- 仅提供 HTTP 类型项目。
+- GET /api/v1/user-projects；响应 data 数组含 id、name、teamId、type（请求头 `X-Apifox-Version: 2024-03-28`，`Authorization` 使用宿主令牌占位符；仅提供 HTTP 类型项目）。
+- GET /api/v1/user-teams?locale=zh-CN；响应 data 数组含 id、name（同上请求头）。
+- GET /api/v1/projects/{projectId}/modules；响应 data 数组含 id、name、type（`type == "DEFAULT"` 表示默认模块；请求头 `Authorization` 使用宿主令牌占位符，另带 `X-Project-Id: {projectId}`、`X-Client-Version: 2.7.17`）。
 
-这两个查询接口未列入当前公开开放 API 文档，作为官方插件兼容协议接入，可能随服务变化。结构不匹配或查询失败时保留原配置并提示手动填写。文档导入使用公开的 [OpenAPI 导入 API](https://apifox-openapi.apifox.cn/api-173409873)。
+这些查询接口未列入当前公开开放 API 文档，作为官方插件兼容协议接入，可能随服务变化。结构不匹配或查询失败时保留原配置并提示手动填写。文档导入使用公开的 [OpenAPI 导入 API](https://apifox-openapi.apifox.cn/api-173409873)。

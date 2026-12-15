@@ -714,6 +714,47 @@
         margin: 2px 0 0;
         font-size: 11px;
       }
+      .config-modules {
+        display: grid;
+        gap: 6px;
+        padding: 8px;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: var(--surface);
+      }
+      .config-modules-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .config-modules .hint {
+        margin: 0;
+        font-size: 11px;
+      }
+      .module-row {
+        display: grid;
+        gap: 4px;
+        padding: 6px 0;
+        border-top: 1px solid var(--line);
+      }
+      .module-row-name {
+        font-size: 12px;
+        word-break: break-all;
+      }
+      .module-row-controls {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 6px;
+      }
+      .module-row-controls input,
+      .module-row-controls select {
+        min-width: 0;
+      }
+      .module-manual-id {
+        grid-column: 1 / -1;
+      }
       @media (min-width: 300px) {
         #settings .config-row,
         #settings .project-field,
@@ -936,8 +977,22 @@
           >模块 ID<input
             placeholder="留空为默认模块"
             id="module"
-            inputmode="numeric" /></label
-        ><label class="config-row"
+            inputmode="numeric"
+        /></label>
+        <div class="config-modules">
+          <div class="config-modules-head">
+            <span>模块映射</span
+            ><button id="load-modules" type="button">获取 Apifox 模块</button>
+          </div>
+          <p class="hint">
+            按本地模块指定目标 Apifox 模块与上传路径前缀；留空模块跟随上方「模块
+            ID」，留空前缀沿用
+            .apifox-helper.properties（若有）。修改后点下方「保存项目配置」生效。
+          </p>
+          <p id="module-mapping-status" class="hint" role="status"></p>
+          <div id="module-rows"></div>
+        </div>
+        <label class="config-row"
           >已有文档的处理<select id="overwrite">
             <option value="AUTO_MERGE">自动合并</option>
             <option value="OVERWRITE_EXISTING">覆盖</option>
@@ -1170,6 +1225,11 @@
         busy = false,
         expanded = new Set(["root"]),
         treeSearch = "";
+      let remoteModules = [],
+        modulesKey = "",
+        moduleListMessage = "",
+        moduleDrafts = new Map(),
+        lastRemoteProjectId = "";
       const text = (tag, value, cls) => {
         const n = document.createElement(tag);
         n.textContent = value;
@@ -1285,6 +1345,7 @@
           `${cached ? "已恢复上次扫描，" : ""}识别到 ${result.endpoints.length} 个接口，${warningSummary || "0 条错误"}，${(result.notices || []).length} 条结构提示。`,
           blockingCount > 0,
         );
+        renderModuleRows();
       }
       function restoreSnapshot(state) {
         const snapshot = state.snapshot;
@@ -1365,6 +1426,7 @@
           "save-config",
           "save-debug",
           "load-projects",
+          "load-modules",
           "private_api_url",
           "token-input",
           "save-token",
@@ -1448,6 +1510,10 @@
             debugDrafts: new Map(debugDrafts),
             config,
             configDirty,
+            moduleDrafts: new Map(
+              [...moduleDrafts.entries()].map(([k, v]) => [k, { ...v }]),
+            ),
+            lastRemoteProjectId,
             expanded: new Set(expanded),
             treeSearch,
             fields: Object.fromEntries(formIds.map((id) => [id, $(id).value])),
@@ -1474,6 +1540,11 @@
         filteredProjects = [];
         projectsLoaded = false;
         projectListMessage = "";
+        remoteModules = [];
+        modulesKey = "";
+        moduleListMessage = "";
+        moduleDrafts = new Map();
+        lastRemoteProjectId = "";
         $("project-filter").value = "";
         result = null;
         scannedAtMs = null;
@@ -1502,6 +1573,7 @@
         $("settings-toggle").setAttribute("aria-expanded", "false");
         document.querySelector('[data-tab="model"]').click();
         diagnostics({});
+        renderModuleRows();
         viewList(false);
         counts();
         status(
@@ -1525,6 +1597,10 @@
         if (saved.configDirty) {
           config = saved.config;
           configDirty = true;
+          moduleDrafts = new Map(
+            [...(saved.moduleDrafts || [])].map(([k, v]) => [k, { ...v }]),
+          );
+          lastRemoteProjectId = saved.lastRemoteProjectId || "";
         }
         for (const [id, value] of Object.entries(saved.fields)) {
           if (
@@ -1545,6 +1621,7 @@
             $(id).value = value;
         }
         viewList(false);
+        renderModuleRows();
         if (result) {
           const index = result.endpoints.findIndex(
             (e) => "endpoint:" + e.operation.operationId === activeKey,
@@ -2641,6 +2718,8 @@
           "module",
         ])
           $(key).value = "";
+        lastRemoteProjectId = "";
+        clearRemoteModuleDrafts();
         projectCaption();
         tokenHint();
       });
@@ -2671,8 +2750,11 @@
         $("config-project").textContent = label ? "本地项目：" + label : "";
         $("config-project").title = root;
         $("project-change-status").classList.add("hidden");
+        lastRemoteProjectId = config.project_id || "";
+        resetModuleDraftsFromConfig();
         projectCaption();
         renderProjects();
+        renderModuleRows();
         if (v.message) status(v.message);
         if (
           !$("project-picker").classList.contains("hidden") &&
@@ -2742,6 +2824,51 @@
           }
           next[k] = s ? Number(s) : null;
         }
+        const moduleSettings = {};
+        for (const row of $("module-rows").querySelectorAll(".module-row")) {
+          const path = row.dataset.modulePath;
+          const select = row.querySelector(".module-target");
+          const manualInput = row.querySelector(".module-manual-id");
+          let apifoxModule = null;
+          if (select.value === "manual") {
+            const id = manualInput.value.trim();
+            if (!/^\d+$/.test(id)) {
+              status("手动填写的 Apifox 模块 ID 必须是数字", true);
+              manualInput.focus();
+              return;
+            }
+            apifoxModule = id;
+          } else if (select.value) {
+            apifoxModule = select.value;
+          }
+          const prefix = row.querySelector(".module-prefix").value.trim();
+          if (apifoxModule !== null || prefix) {
+            moduleSettings[path] = {
+              apifox_module: apifoxModule,
+              prefix,
+            };
+          }
+        }
+        const rendered = new Set(
+          [...$("module-rows").querySelectorAll(".module-row")].map(
+            (row) => row.dataset.modulePath,
+          ),
+        );
+        for (const [path, draft] of moduleDrafts.entries()) {
+          if (rendered.has(path)) continue;
+          const apifoxModule =
+            draft.mode === "manual" || draft.mode === "id"
+              ? (draft.apifoxModule || "").trim() || null
+              : null;
+          const prefix = (draft.prefix || "").trim();
+          if (apifoxModule !== null || prefix) {
+            moduleSettings[path] = {
+              apifox_module: apifoxModule,
+              prefix,
+            };
+          }
+        }
+        next.module_settings = moduleSettings;
         const chosen = remoteProjects.find((p) => p.id === next.project_id);
         next.project_name =
           chosen?.name ||
@@ -2754,6 +2881,202 @@
             ? config.team_name || ""
             : "");
         send({ op: "save-config", config: next });
+      };
+      function rulePrefixFor(modulePath) {
+        const prefixes = result?.rule_prefixes;
+        if (!prefixes) return "";
+        if (Object.hasOwn(prefixes, modulePath)) return prefixes[modulePath];
+        let current = modulePath;
+        while (current.includes("/")) {
+          current = current.slice(0, current.lastIndexOf("/"));
+          if (Object.hasOwn(prefixes, current)) return prefixes[current];
+        }
+        return Object.hasOwn(prefixes, "") ? prefixes[""] : "";
+      }
+      function resetModuleDraftsFromConfig() {
+        moduleDrafts = new Map();
+        for (const [path, saved] of Object.entries(
+          config.module_settings || {},
+        )) {
+          const apifoxModule = saved?.apifox_module
+            ? String(saved.apifox_module)
+            : "";
+          moduleDrafts.set(path, {
+            mode: apifoxModule ? "id" : "",
+            apifoxModule,
+            prefix: saved?.prefix || "",
+          });
+        }
+      }
+      function clearRemoteModuleDrafts() {
+        remoteModules = [];
+        modulesKey = "";
+        moduleListMessage = "";
+        const paths = new Set([
+          ...moduleDrafts.keys(),
+          ...Object.keys(config.module_settings || {}),
+        ]);
+        for (const path of paths) {
+          const existingPrefix = moduleDrafts.has(path)
+            ? moduleDrafts.get(path).prefix || ""
+            : (config.module_settings || {})[path]?.prefix || "";
+          moduleDrafts.set(path, {
+            mode: "",
+            apifoxModule: "",
+            prefix: existingPrefix,
+          });
+        }
+        renderModuleRows();
+      }
+      function localModuleList() {
+        const modules = new Map();
+        for (const e of result?.endpoints || []) {
+          const identity = endpointIdentity(e);
+          if (!modules.has(identity.modulePath))
+            modules.set(identity.modulePath, identity.module);
+        }
+        const extraPaths = [
+          ...Object.keys(config.module_settings || {}),
+          ...Object.keys(result?.rule_prefixes || {}),
+        ];
+        for (const [path, draft] of moduleDrafts.entries()) {
+          if (draft.mode || draft.apifoxModule || draft.prefix) {
+            extraPaths.push(path);
+          }
+        }
+        for (const path of extraPaths) {
+          if (!modules.has(path))
+            modules.set(path, path.split("/").pop() || "根项目");
+        }
+        return [...modules.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      }
+      function currentModulesKey() {
+        return (
+          $("private_api_url").value.trim() + "|" + $("project_id").value.trim()
+        );
+      }
+      function renderModuleRows() {
+        const container = $("module-rows");
+        container.replaceChildren();
+        $("module-mapping-status").textContent = moduleListMessage;
+        const modules = localModuleList();
+        if (!modules.length) {
+          container.append(
+            text(
+              "p",
+              "扫描接口后列出本地模块，再为每个模块选择目标与前缀。",
+              "hint",
+            ),
+          );
+          return;
+        }
+        const options = modulesKey === currentModulesKey() ? remoteModules : [];
+        for (const [path, name] of modules) {
+          const saved = (config.module_settings || {})[path] || {};
+          const draft = moduleDrafts.has(path)
+            ? moduleDrafts.get(path)
+            : {
+                mode: saved.apifox_module ? "id" : "",
+                apifoxModule: saved.apifox_module
+                  ? String(saved.apifox_module)
+                  : "",
+                prefix: saved.prefix || "",
+              };
+          const row = document.createElement("div");
+          row.className = "module-row";
+          row.dataset.modulePath = path;
+          row.append(
+            text(
+              "div",
+              path ? `${name}（${path}）` : `${name}（根项目）`,
+              "module-row-name",
+            ),
+          );
+          const controls = document.createElement("div");
+          controls.className = "module-row-controls";
+          const select = document.createElement("select");
+          select.className = "module-target";
+          select.setAttribute("aria-label", `${name} 的目标 Apifox 模块`);
+          const defaultOption = text("option", "默认（跟随模块 ID）");
+          defaultOption.value = "";
+          select.append(defaultOption);
+          for (const m of options) {
+            const label = m.is_default
+              ? `${m.name}（默认 · ID ${m.id}）`
+              : `${m.name}（ID ${m.id}）`;
+            const option = text("option", label);
+            option.value = m.id;
+            select.append(option);
+          }
+          if (
+            draft.mode !== "manual" &&
+            draft.apifoxModule &&
+            !options.some((m) => m.id === draft.apifoxModule)
+          ) {
+            const option = text("option", `模块 ${draft.apifoxModule}`);
+            option.value = draft.apifoxModule;
+            select.append(option);
+          }
+          const manualOption = text("option", "手动填写 ID…");
+          manualOption.value = "manual";
+          select.append(manualOption);
+          select.value =
+            draft.mode === "manual" ? "manual" : draft.apifoxModule || "";
+          const prefix = document.createElement("input");
+          prefix.className = "module-prefix";
+          const rulePrefix = rulePrefixFor(path);
+          prefix.placeholder = rulePrefix
+            ? `留空沿用配置：${rulePrefix}`
+            : "上传路径前缀，如 /shop（可选）";
+          prefix.value = draft.prefix || "";
+          prefix.setAttribute("aria-label", `${name} 的上传路径前缀`);
+          const manualInput = document.createElement("input");
+          manualInput.className =
+            draft.mode === "manual"
+              ? "module-manual-id"
+              : "module-manual-id hidden";
+          manualInput.inputMode = "numeric";
+          manualInput.placeholder = "Apifox 模块 ID";
+          manualInput.value =
+            draft.mode === "manual" ? draft.apifoxModule || "" : "";
+          manualInput.setAttribute("aria-label", `${name} 的 Apifox 模块 ID`);
+          const syncDraft = () => {
+            const nextDraft = {
+              mode:
+                select.value === "manual" ? "manual" : select.value ? "id" : "",
+              apifoxModule:
+                select.value === "manual"
+                  ? manualInput.value.trim()
+                  : select.value,
+              prefix: prefix.value,
+            };
+            moduleDrafts.set(path, nextDraft);
+          };
+          select.addEventListener("change", () => {
+            configDirty = true;
+            manualInput.classList.toggle("hidden", select.value !== "manual");
+            syncDraft();
+            if (select.value === "manual") manualInput.focus();
+          });
+          for (const el of [manualInput, prefix]) {
+            el.addEventListener("input", () => {
+              configDirty = true;
+              syncDraft();
+            });
+          }
+          controls.append(select, prefix, manualInput);
+          row.append(controls);
+          container.append(row);
+        }
+      }
+      $("load-modules").onclick = () => {
+        if (busy) return;
+        moduleListMessage = "";
+        send({
+          op: "list-modules",
+          private_api_url: $("private_api_url").value.trim(),
+          project_id: $("project_id").value.trim(),
+        });
       };
       function projectCaption() {
         const id = $("project_id").value.trim(),
@@ -2898,6 +3221,10 @@
             "module",
           ])
             $(key).value = "";
+          lastRemoteProjectId = project.id;
+          clearRemoteModuleDrafts();
+        } else {
+          lastRemoteProjectId = project.id;
         }
         configDirty =
           configDirty ||
@@ -2974,7 +3301,8 @@
         }
       });
       $("project_id").addEventListener("input", () => {
-        if ($("project_id").value.trim() !== config.project_id)
+        const id = $("project_id").value.trim();
+        if (id !== config.project_id)
           for (const key of [
             "endpoint_folder",
             "schema_folder",
@@ -2982,6 +3310,10 @@
             "module",
           ])
             $(key).value = "";
+        if (id !== lastRemoteProjectId) {
+          lastRemoteProjectId = id;
+          clearRemoteModuleDrafts();
+        }
         projectCaption();
       });
       $("scan").onclick = () => send({ op: "scan", scope: "project" });
@@ -3235,6 +3567,10 @@
           };
           tokenHint();
           clearServerProjects();
+          remoteModules = [];
+          modulesKey = "";
+          moduleListMessage = "";
+          renderModuleRows();
           projectCaption();
           if (v.message) status(v.message);
         } else if (v.op === "debug-saved") {
@@ -3256,6 +3592,14 @@
           projectListMessage = v.notices?.join(" ") || "";
           renderProjects();
           projectCaption();
+        } else if (v.op === "modules") {
+          remoteModules = v.modules;
+          modulesKey = currentModulesKey();
+          moduleListMessage = v.modules.length
+            ? ""
+            : "该项目暂无可选模块，将使用默认模块。";
+          renderModuleRows();
+          status("Apifox 模块列表已加载，可为各本地模块选择目标");
         } else if (v.op === "scan") {
           renderScan(v.export, v.scannedAtMs, v.snapshotSaved === true, false);
           if (v.snapshotError)
@@ -3277,6 +3621,10 @@
           if (action === "list-projects") {
             projectListMessage = v.message;
             renderProjects();
+          }
+          if (action === "list-modules") {
+            moduleListMessage = v.message;
+            renderModuleRows();
           }
         } else if (v.op === "notice") {
           const effectiveAction =

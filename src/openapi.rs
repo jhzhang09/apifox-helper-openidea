@@ -42,6 +42,8 @@ pub struct Export {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_prefixes: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointLocation {
@@ -1866,5 +1868,6 @@ pub fn generate_with_project(
         endpoints,
         warnings,
         notices: schemas.notices.into_iter().collect(),
+        rule_prefixes: BTreeMap::new(),
     }
 }

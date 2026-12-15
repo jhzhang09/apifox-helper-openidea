@@ -16,7 +16,7 @@
 - **保留真实数据模型**：解析嵌套 DTO、泛型、继承、集合、Map、内部类、枚举字典说明（`@JsonValue` / `x-apifox-enum`）、类级 `@JsonNaming`/`@JsonIgnoreProperties` 与循环引用；模型使用可读名称，不按 `Result` 等类名硬套响应结构。
 - **说明自动回退**：Swagger / OpenAPI 注解中的非空说明优先，Javadoc / KDoc 兜底，支持请求参数、请求体、查询 DTO 和响应说明。
 - **接口树与宿主集成**：按 Maven / Gradle 模块、包、Controller、接口组织，支持搜索、折叠、双击或诊断文件名跳转源码，并提供 OpenIDEA Endpoints 索引、编辑器行标记（Line Markers）和光标同步定位。
-- **Apifox 同步**：选择账号可访问的项目，配置目录、分支和模块，右键或工具栏同步单个接口、整个分组或当前搜索筛选结果。
+- **Apifox 同步**：选择账号可访问的项目，在线拉取或手填目标模块、目录和分支，支持按本地 Maven / Gradle 模块分别映射 Apifox 模块与上传路径前缀，右键或工具栏同步单个接口、整个分组或当前搜索筛选结果。
 - **HTTP 调试**：从模型生成请求示例，支持路径/查询/请求头快捷填参、全局默认请求头、按接口隔离调试草稿与响应、一键复制 cURL / OpenAPI，以及响应 JSON 格式化与耗时显示。
 
 例如下面的返回类型：
@@ -31,18 +31,7 @@ public ResponseEntity<Result<Page<User>>> list()
 
 本插件以常驻侧栏组织“扫描 → 检查模型 → 调试 → 同步”，用户可以在上传前检查接口参数、请求体与响应模型，并按模块、Controller 或当前搜索结果操作。
 
-界面上的主要能力包括：接口树搜索与分组右键操作、双击或诊断文件链接跳转源码、请求/响应模型树（含约束条件与枚举字典说明）展开、OpenAPI 关联模型预览与快捷复制、Apifox 项目搜索选择，以及按接口隔离草稿和响应的 HTTP 调试。扫描结果和配置按本地项目隔离；关闭工程后可恢复带时间标记的上次扫描，上传时重新读取源码校验。
-
-与已发布的 [Spring Api Export v0.1.2](https://github.com/YUYUY9527/spring-api-export/tree/673d3a895bc14074034bd132097a629de24e31b6) 相比：
-
-| 交互     | Spring Api Export v0.1.2             | 本插件                                    |
-| -------- | ------------------------------------ | ----------------------------------------- |
-| 入口     | 右键菜单、命令、宿主输入框与多选弹窗 | 常驻侧栏，同时保留命令入口                |
-| 接口选择 | 弹窗接口列表                         | 模块/包/Controller 树、搜索、分组右键操作 |
-| 文档检查 | 导出 Markdown / OpenAPI 文件         | 侧栏请求与响应模型树、OpenAPI 预览        |
-| 调试     | 清单中未注册调试命令或视图           | 集成 HTTP 请求编辑、发送和响应查看        |
-
-上述对比来自该版本的 [清单](https://github.com/YUYUY9527/spring-api-export/blob/673d3a895bc14074034bd132097a629de24e31b6/plugin.toml) 和 [命令实现](https://github.com/YUYUY9527/spring-api-export/blob/673d3a895bc14074034bd132097a629de24e31b6/src/lib.rs)。它已有菜单与弹窗界面；本插件的区别是常驻可视化工作台，并提供 Kotlin/JAX-RS 源码识别与调试流程。
+界面上的主要能力包括：接口树搜索与分组右键操作、双击或诊断文件链接跳转源码、请求/响应模型树（含约束条件与枚举字典说明）展开、OpenAPI 关联模型预览与快捷复制、Apifox 项目与模块在线选择、多模块路径前缀映射，以及按接口隔离草稿和响应的 HTTP 调试。扫描结果和配置按本地项目隔离；关闭工程后可恢复带时间标记的上次扫描，上传时重新读取源码校验。
 
 ## 兼容性
 
@@ -88,7 +77,7 @@ public ResponseEntity<Result<Page<User>>> list()
 - **单击接口**：查看请求/响应模型、OpenAPI（含关联模型与工具栏操作）和调试请求。
 - **生成测试数据**：在调试区按请求模型重新生成 JSON 请求体，并补全路径占位符和空查询参数。保留请求头与已填参数，不自动发送；生成值不是数据库中的真实业务记录。
 - **双击接口或点击诊断文件名**：直接跳转源码声明（优先利用快照快速定位，不因无关文件语法错误阻塞）。
-- **右键接口或分组**：上传到 Apifox，或导出 OpenAPI JSON / YAML；搜索筛选时分组菜单额外提供“仅同步/导出筛选接口”，单接口菜单还支持复制 cURL 与跳转源码。
+- **右键接口或分组**：上传到 Apifox，或导出 OpenAPI JSON / YAML；搜索筛选时分组菜单额外提供“仅同步/导出筛选接口”，单接口菜单还支持复制接口路径、复制 cURL 与跳转源码。
 - **右键根节点**：操作整个扫描结果。
 
 导出文件为项目根目录的 `apifox-openapi.json` / `apifox-openapi.yaml`。已有文件会询问是否覆盖。
@@ -101,12 +90,12 @@ public ResponseEntity<Result<Page<User>>> list()
    私有化部署：在侧栏 **Apifox 设置 → 私有化 API 地址** 填入管理员提供的 HTTPS 根地址（可带端口或反向代理前缀，不含接口路径），在 **私有化令牌** 中直接保存（或在插件 Secrets 中设置 `Apifox Private Access Token`），允许 `net:ask` 并授权目标主机。重新选择项目或手填项目 ID 后保存。留空切回公网；该地址不改变接口调试地址。私有化令牌是插件级密钥，多个私服不分别保存令牌；切换实例前请更换对应令牌。
 
 3. 打开侧栏 **Apifox 设置 → 同步项目**。首次点开自动加载项目，可按项目名、团队或 ID 搜索；选中后弹层自动收起，也可以手动填写 ID。
-4. 按需填写接口目录、模型目录、分支和模块 ID，点击 **保存项目配置**。调试地址和默认请求头在接口的 **调试 → 调试设置** 中单独保存。
-5. 扫描后右键目标接口或分组，选择 **上传到 Apifox**，核对同步确认框中的目标和覆盖策略。
+4. 按需填写接口目录、模型目录、分支和默认模块 ID；多模块项目可在 **模块映射** 区点击 **获取 Apifox 模块** 为每个本地模块选择目标 Apifox 模块并设置上传路径前缀（留空沿用模块目录或根目录 `.apifox-helper.properties` 中的静态 `class.prefix.path`），点击 **保存项目配置**。调试地址和默认请求头在接口的 **调试 → 调试设置** 中单独保存。
+5. 扫描后右键目标接口或分组，选择 **上传到 Apifox**，核对同步确认框中的目标、分批映射计划和覆盖策略。
 
 默认策略为 `AUTO_MERGE`，不会主动删除未匹配资源或移动已有接口目录。具体合并结果由 Apifox 决定，已有手工维护内容仍应核对。未解析模型或重复路由等阻断错误会自动展开，可在侧栏核对并点击文件名跳转修复。
 
-切换同步项目会清空原项目的目录、分支和模块 ID，避免误用；选择后统一保存才会生效。配置按**本地项目根目录**隔离，移动项目或换工作树会使用另一份配置。
+切换同步项目或服务器会清空原项目的目录、分支、模块 ID 以及模块映射中的远端模块选择（本地路径前缀保留），避免误用；保存配置后生效。配置按**本地项目根目录**隔离，移动项目或换工作树会使用另一份配置。
 
 ### 调试接口
 
@@ -123,18 +112,18 @@ public ResponseEntity<Result<Page<User>>> list()
 | `editor.read`                     | 是   | 读取光标位置和未保存的编辑缓冲区                                            |
 | `storage`                         | 是   | 按本地项目根目录保存同步配置                                                |
 | `secrets`                         | 否   | 检查/保存/清除系统密钥库中的访问令牌，并由宿主注入请求头                     |
-| `clipboard`                       | 否   | 点击“复制 cURL / OpenAPI”时写入系统剪贴板                                   |
+| `clipboard`                       | 否   | 点击“复制接口路径 / cURL / OpenAPI”时写入系统剪贴板                           |
 | `fs.read:~/.m2/repository`        | 否   | 按需读取本地 Maven 仓库依赖 JAR（`-sources.jar` / `.class`）以补全外部模型  |
 | `fs.read:~/.gradle/caches`        | 否   | 按需读取本地 Gradle 缓存依赖 JAR（`-sources.jar` / `.class`）以补全外部模型 |
 | `process:mvn`                     | 否   | 本地仓库未授权或自定义路径时，离线获取 Maven 依赖类路径（`mvn -o`）         |
 | `process:javap`                   | 否   | 在获取类路径后按需读取外部类字节码结构（`javap -p -v`）                     |
-| `net:api.apifox.com`              | 否   | 用户选择项目时查询列表，执行同步时上传 OpenAPI                              |
+| `net:api.apifox.com`              | 否   | 用户选择项目或模块时查询列表，执行同步时上传 OpenAPI                        |
 | `net:localhost` / `net:127.0.0.1` | 否   | 本机 HTTP(S) 接口调试                                                       |
 | `net:ask`                         | 否   | 查询或同步私有化 Apifox、调试其他 HTTPS 主机时，按主机询问授权              |
 
 离线生成文档无需网络或令牌；可选的 `fs.read` 与 `process:mvn` / `process:javap` 仅在用户显式授权后用于按需解析本地依赖类型，插件没有遥测、后台同步或任意进程执行权限。
 
-- **项目查询**：向 Apifox 发出 GET 请求，返回团队和项目名称、ID。
+- **项目与模块查询**：向 Apifox 发出 GET 请求，返回团队、项目与模块名称、ID。
 - **文档同步**：上传生成的 OpenAPI，包含接口路径、数据模型、说明与示例；不上传 Java / Kotlin 源文件。
 - **接口调试**：向用户填写的目标发送请求头和请求体。
 - **访问令牌**：公网使用 `apifox_token`，私有化使用 `apifox_private_token`，均由宿主密钥库注入；不进入 HTML 页面、项目配置或导出文件。
@@ -172,4 +161,4 @@ cargo run --locked --example export -- examples/demo yaml > /tmp/example-openapi
 
 本项目采用 [Apache-2.0](LICENSE)，完整第三方许可见 [NOTICE](NOTICE)，依赖清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-感谢 [OpenIDEA](https://github.com/l0ng-ai/openidea) 的插件 SDK 和示例、[Apifox Helper](https://plugins.jetbrains.com/plugin/20549-apifoxhelper) 的功能设计，以及 [spring-api-export](https://github.com/YUYUY9527/spring-api-export) 的参考实现。本项目独立实现适配逻辑，未复制 Apifox 官方插件或 spring-api-export 的源码，也不分发原始 IDEA 插件安装包。
+感谢 [OpenIDEA](https://github.com/l0ng-ai/openidea) 的插件 SDK 和示例，以及 [Apifox Helper](https://plugins.jetbrains.com/plugin/20549-apifoxhelper) 的功能设计。本项目独立实现适配逻辑，未复制 Apifox 官方插件的源码，也不分发原始 IDEA 插件安装包。
