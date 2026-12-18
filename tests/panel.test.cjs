@@ -1868,6 +1868,28 @@ function moduleExport() {
   return value;
 }
 
+test("父目录只提供继承前缀，隐藏映射在保存时保留", () => {
+  const state = localState("/project", "42");
+  state.config.module_settings = { video: { apifox_module: "33", prefix: "" } };
+  const p = panel(state);
+  const value = moduleExport();
+  value.endpoints = [value.endpoints[0]];
+  value.endpoints[0].module_path = "video/video-web";
+  value.endpoints[0].module = "video-web";
+  value.rule_prefixes = { video: "/gateway" };
+  p.reply({ op: "scan", export: value });
+  const rows = p.$("module-rows").querySelectorAll(".module-row");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].dataset.modulePath, "video/video-web");
+  assert.match(rows[0].querySelector(".module-prefix").placeholder, /gateway/);
+  p.$("save-config").click();
+  assert.deepEqual(
+    p.sent.at(-1).config.module_settings,
+    state.config.module_settings,
+  );
+  p.window.close();
+});
+
 test("扫描后按本地模块渲染映射行，统一由保存项目配置保存且保留 64 位字符串 ID", () => {
   const p = panel(localState("/project", "42"));
   p.reply({ op: "scan", export: moduleExport() });

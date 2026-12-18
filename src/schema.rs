@@ -3,6 +3,61 @@ use crate::source::{self, Class, EnumConstructor, EnumReturnExpr, Field, annotat
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// 外部依赖查找和未解析诊断共用平台边界，不从普通依赖仓库推测平台类。
+pub(crate) fn is_platform_type(name: &str) -> bool {
+    [
+        "java.", "javax.", "jakarta.", "sun.", "com.sun.", "jdk.", "kotlin.", "kotlinx.", "scala.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+// 时间类型的导入识别、依赖过滤与 Schema 使用同一份映射。格式沿用常见的字符串序列化约定。
+const TEMPORAL_TYPES: &[(&str, &str)] = &[
+    ("java.time.LocalDate", "date"),
+    ("java.time.LocalDateTime", "date-time"),
+    ("java.time.OffsetDateTime", "date-time"),
+    ("java.time.ZonedDateTime", "date-time"),
+    ("java.time.Instant", "date-time"),
+    ("java.time.LocalTime", ""),
+    ("java.time.OffsetTime", ""),
+    ("java.util.Date", "date-time"),
+    ("java.sql.Date", "date-time"),
+    ("java.sql.Timestamp", "date-time"),
+    ("java.time.YearMonth", "year-month"),
+    ("java.time.Duration", "duration"),
+    ("java.time.Year", ""),
+    ("java.time.MonthDay", ""),
+    ("java.time.Period", ""),
+    ("java.time.Month", ""),
+    ("java.time.DayOfWeek", ""),
+    ("java.time.ZoneId", ""),
+    ("java.time.ZoneOffset", ""),
+    ("java.util.Calendar", "date-time"),
+    ("javax.xml.datatype.XMLGregorianCalendar", "date-time"),
+    ("org.joda.time.DateTime", "date-time"),
+    ("org.joda.time.ReadableDateTime", "date-time"),
+];
+
+pub(crate) fn temporal_format(name: &str) -> Option<&'static str> {
+    // 旧版支持无导入的时间简单名，仅在无法绑定具体类时沿用。
+    let legacy = matches!(
+        name,
+        "LocalDate"
+            | "LocalDateTime"
+            | "OffsetDateTime"
+            | "ZonedDateTime"
+            | "Instant"
+            | "LocalTime"
+            | "OffsetTime"
+            | "Date"
+            | "Timestamp"
+    );
+    TEMPORAL_TYPES.iter().find_map(|&(fqn, format)| {
+        (fqn == name || (legacy && fqn.rsplit('.').next() == Some(name))).then_some(format)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Type {
     pub name: String,
@@ -395,7 +450,10 @@ impl<'a> Schemas<'a> {
             "com.google.gson.JsonObject",
             "com.google.gson.JsonArray",
             "com.google.gson.JsonElement",
-        ] {
+        ]
+        .into_iter()
+        .chain(TEMPORAL_TYPES.iter().map(|&(name, _)| name))
+        {
             if full.rsplit('.').next() == Some(name)
                 && ctx
                     .imports
@@ -580,11 +638,7 @@ impl<'a> Schemas<'a> {
                 return json!({"type":"number","format":"double"});
             }
             "boolean" | "Boolean" => return json!({"type":"boolean"}),
-            "LocalDate" => return json!({"type":"string","format":"date"}),
-            "Date" | "Instant" | "LocalDateTime" | "OffsetDateTime" | "ZonedDateTime"
-            | "Timestamp" => return json!({"type":"string","format":"date-time"}),
             "UUID" => return json!({"type":"string","format":"uuid"}),
-            "LocalTime" | "OffsetTime" => return json!({"type":"string"}),
             "MultipartFile" | "File" | "InputStream" => {
                 return json!({"type":"string","format":"binary"});
             }
@@ -594,16 +648,34 @@ impl<'a> Schemas<'a> {
             }
             _ => (),
         }
-        let Some(class) = self.resolve(&ty.name, ctx) else {
+        let class = self.resolve(&ty.name, ctx);
+        let name = class
+            .map(Class::qualified)
+            .unwrap_or_else(|| Self::external_name(&ty.name, ctx));
+        if (class.is_none() || name.contains('.'))
+            && let Some(format) = temporal_format(&name)
+        {
+            let mut schema = json!({"type":"string"});
+            if !format.is_empty() {
+                schema["format"] = json!(format);
+            }
+            return schema;
+        }
+        let Some(class) = class else {
+            let signature = ty.signature();
+            let reason = if is_platform_type(&name) {
+                format!("平台类型 {name} 的 JSON 结构取决于序列化方式，未展开字段")
+            } else {
+                "未推测字段".into()
+            };
             self.warn(format!(
-                "无法解析类型 {}（{}），未推测字段",
-                ty.signature(),
+                "无法解析类型 {signature}（{}），{reason}",
                 ctx.path
             ));
-            return json!({"type":"object","description":format!("未解析类型：{}",ty.signature()),"x-apifox-unresolved":ty.signature()});
+            return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
         };
         let resolved = Type {
-            name: class.qualified(),
+            name,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         };

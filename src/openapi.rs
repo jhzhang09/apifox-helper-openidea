@@ -266,6 +266,43 @@ struct RouteEntry {
     has_controller: bool,
     contrib_ops: Vec<(bool, Value)>,
 }
+type ModuleRoutes = BTreeMap<String, RouteEntry>;
+type RouteIndex = HashMap<(String, String), ModuleRoutes>;
+
+/// 只有控制器覆盖了客户端的所有条件变体时，才能忽略整个跨模块 Feign 声明。
+fn mirror_pairs(modules: &ModuleRoutes) -> impl Iterator<Item = (usize, usize)> + '_ {
+    modules
+        .values()
+        .filter(|entry| !entry.has_controller)
+        .filter_map(|client| {
+            let controller = modules
+                .values()
+                .filter(|entry| entry.has_controller)
+                .filter(|entry| {
+                    client.conds.iter().all(|f| {
+                        entry
+                            .conds
+                            .iter()
+                            .any(|c| !c.is_feign && !f.cond.is_distinct_from(&c.cond))
+                    })
+                })
+                .map(|entry| entry.index)
+                .min()?;
+            Some((client.index, controller))
+        })
+}
+
+fn remove_mirrors<T>(items: &mut Vec<T>, mirrors: &HashSet<usize>) {
+    if !mirrors.is_empty() {
+        let mut index = 0;
+        items.retain(|_| {
+            let keep = !mirrors.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+}
+
 fn update_endpoint_source(
     ep: &mut Endpoint,
     c: &Class,
@@ -279,22 +316,37 @@ fn update_endpoint_source(
     ep.declaration_file = inherited.then(|| declaration.path.clone());
     ep.line = m.line;
     ep.end_line = m.end_line;
-    ep.module = c
-        .path
-        .rsplit_once("/src/")
-        .map(|(prefix, _)| prefix.rsplit('/').next().unwrap_or(prefix))
+    let module_path = source_module_path(&c.path);
+    ep.module = module_path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
         .unwrap_or("项目")
         .to_string();
-    ep.module_path = c
-        .path
-        .rsplit_once("/src/")
-        .map(|(prefix, _)| prefix)
-        .unwrap_or("")
-        .to_string();
+    ep.module_path = module_path;
     ep.package = c.package.clone();
     ep.controller = c.name.clone();
     ep.controller_name = controller_name;
 }
+fn source_module_path(path: &str) -> String {
+    path.rsplit_once("/src/")
+        .map(|(prefix, _)| prefix.to_string())
+        .unwrap_or_default()
+}
+
+/// 模块内条件合并完成后再生成文档，避免后续变体覆盖其他模块的首个声明。
+pub(crate) fn merged_paths(endpoints: &[Endpoint]) -> Value {
+    let mut paths = json!({});
+    for ep in endpoints {
+        let item = &mut paths[&ep.path];
+        let method = ep.method.to_ascii_lowercase();
+        if item[&method].is_null() {
+            item[method] = ep.operation.clone();
+        }
+    }
+    paths
+}
+
 fn normalize_condition_expr(raw: &str, lowercase_key: bool) -> String {
     let trimmed = raw.trim();
     if let Some((k, v)) = trimmed.split_once("!=") {
@@ -1167,8 +1219,7 @@ pub fn list_endpoints(
 ) -> Vec<EndpointLocation> {
     let index = ClassIndex::new(classes);
     let mut out = Vec::new();
-    let mut operation_ids = HashSet::new();
-    let mut seen_routes = HashSet::new();
+    let mut routes = RouteIndex::new();
     for c in classes {
         if c.is_external
             || !["RestController", "Controller", "FeignClient", "Path"]
@@ -1177,7 +1228,10 @@ pub fn list_endpoints(
         {
             continue;
         }
-        let (_, base_paths, base_contexts, effective_methods) = effective_controller(c, &index);
+        let (effective_class, base_paths, base_contexts, effective_methods) =
+            effective_controller(c, &index);
+        let is_feign = has(&effective_class.annotations, "FeignClient");
+        let module = source_module_path(&c.path);
         for em in &effective_methods {
             let m = &em.method;
             if has(&m.annotations, "Hidden")
@@ -1203,7 +1257,7 @@ pub fn list_endpoints(
             for raw_base in &base_paths {
                 for raw_path in &method_paths {
                     for verb in &verbs {
-                        let Ok((path, cleaned, _)) = resolve_endpoint_route(
+                        let Ok((_, cleaned, _)) = resolve_endpoint_route(
                             raw_base,
                             raw_path,
                             verb,
@@ -1215,31 +1269,49 @@ pub fn list_endpoints(
                         ) else {
                             continue;
                         };
-                        let id = crate::schema::component_key(&format!(
-                            "{}_{}_{}_{}",
-                            c.qualified(),
-                            m.name,
-                            verb,
-                            path
-                        ));
-                        if !operation_ids.insert(id)
-                            || !seen_routes.insert((cleaned.clone(), verb.to_lowercase()))
-                        {
+                        let modules = routes
+                            .entry((cleaned.clone(), verb.to_lowercase()))
+                            .or_default();
+                        let entry = modules.entry(module.clone()).or_insert_with(|| RouteEntry {
+                            index: out.len(),
+                            conds: Vec::new(),
+                            origin_is_feign: is_feign,
+                            has_controller: false,
+                            contrib_ops: Vec::new(),
+                        });
+                        entry.conds.push(CondOrigin {
+                            cond: route_conditions(&m.annotations, &effective_class),
+                            is_feign,
+                        });
+                        if entry.has_controller || (entry.conds.len() > 1 && is_feign) {
                             continue;
                         }
-                        out.push(EndpointLocation {
+                        entry.has_controller = !is_feign;
+                        let location = EndpointLocation {
                             method: verb.clone(),
                             path: cleaned,
                             handler: format!("{}.{}", c.name, m.name),
                             file: c.path.clone(),
                             declaration_file: em.is_inherited.then(|| declaration.path.clone()),
                             line: m.line,
-                        });
+                        };
+                        if entry.index == out.len() {
+                            out.push(location);
+                        } else {
+                            out[entry.index] = location;
+                        }
                     }
                 }
             }
         }
     }
+    let mirrors = routes
+        .values()
+        .filter(|m| m.len() > 1)
+        .flat_map(mirror_pairs)
+        .map(|(client, _)| client)
+        .collect();
+    remove_mirrors(&mut out, &mirrors);
     out
 }
 
@@ -1359,9 +1431,11 @@ pub fn generate_with_project(
     let mut schemas = Schemas::with_project(classes, project);
     let mut endpoints: Vec<Endpoint> = Vec::new();
     let mut endpoint_meta: Vec<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
-    let mut paths = json!({});
     let mut operation_ids = BTreeSet::new();
-    let mut route_entries: HashMap<(String, String), RouteEntry> = HashMap::new();
+    // 路由去重按本地模块分开。同一模块内的冲突和 Feign 镜像仍走原规则；
+    // 不同模块的控制器都保留，合并文档只放先扫到的一条。
+    let mut route_entries = RouteIndex::new();
+    let mut unscoped_warnings: BTreeSet<String> = BTreeSet::new();
     for c in classes {
         // 仅声明方法映射不会注册 Spring 控制器；注释掉的类和外部 JAR 类不能制造重复路由。
         if c.is_external
@@ -1412,7 +1486,7 @@ pub fn generate_with_project(
                         ) {
                             Ok(v) => v,
                             Err(msg) => {
-                                schemas.warnings.insert(msg);
+                                unscoped_warnings.insert(msg);
                                 continue;
                             }
                         };
@@ -1431,13 +1505,17 @@ pub fn generate_with_project(
                         let cond = route_conditions(&m.annotations, &effective_class);
                         let verb_lower = verb.to_lowercase();
                         let current_is_feign = has(&effective_class.annotations, "FeignClient");
+                        let module_path = source_module_path(&c.path);
+                        let modules = route_entries
+                            .entry((cleaned.clone(), verb_lower))
+                            .or_default();
                         if let Some(RouteEntry {
                             index: idx,
                             conds: existing_conds,
                             origin_is_feign: existing_is_feign,
                             has_controller: existing_has_controller,
                             contrib_ops: existing_contrib_ops,
-                        }) = route_entries.get_mut(&(cleaned.clone(), verb_lower.clone()))
+                        }) = modules.get_mut(&module_path)
                         {
                             if existing_conds
                                 .iter()
@@ -1481,7 +1559,6 @@ pub fn generate_with_project(
                                         .unwrap_or(&c.name)
                                         .to_string();
                                     endpoints[*idx].operation = op.clone();
-                                    paths[&cleaned][&verb_lower] = op.clone();
                                     let mut ep_notices = schemas.op_notices.clone();
                                     if let Some(m) = &placeholder_notice {
                                         ep_notices.insert(m.clone());
@@ -1503,8 +1580,6 @@ pub fn generate_with_project(
                                     *existing_has_controller = true;
                                 } else {
                                     merge_operation(&mut endpoints[*idx].operation, &op);
-                                    paths[&cleaned][&verb_lower] =
-                                        endpoints[*idx].operation.clone();
                                     endpoint_meta[*idx]
                                         .0
                                         .extend(schemas.op_warnings.iter().cloned());
@@ -1576,10 +1651,6 @@ pub fn generate_with_project(
                                     ep_notices,
                                     schemas.op_touched.clone(),
                                 );
-                                if paths[&cleaned].is_null() {
-                                    paths[&cleaned] = json!({});
-                                }
-                                paths[&cleaned][&verb_lower] = op.clone();
                                 let ep = &mut endpoints[*idx];
                                 let ep_operation = op;
                                 update_endpoint_source(
@@ -1647,11 +1718,7 @@ pub fn generate_with_project(
                                     .2
                                     .extend(schemas.op_touched.iter().cloned());
                                 endpoint_meta[*idx].1.insert(msg);
-                                if paths[&cleaned].is_null() {
-                                    paths[&cleaned] = json!({});
-                                }
-                                endpoints[*idx].operation = merged.clone();
-                                paths[&cleaned][&verb_lower] = merged;
+                                endpoints[*idx].operation = merged;
                                 update_endpoint_source(
                                     &mut endpoints[*idx],
                                     c,
@@ -1703,16 +1770,12 @@ pub fn generate_with_project(
                             suffix += 1;
                         }
                         op["operationId"] = json!(id);
-                        if paths[&cleaned].is_null() {
-                            paths[&cleaned] = json!({});
-                        }
-                        paths[&cleaned][&verb_lower] = op.clone();
                         let mut ep_notices = schemas.op_notices.clone();
                         if let Some(msg) = placeholder_notice {
                             ep_notices.insert(msg);
                         }
-                        route_entries.insert(
-                            (cleaned.clone(), verb_lower),
+                        modules.insert(
+                            module_path.clone(),
                             RouteEntry {
                                 index: endpoints.len(),
                                 conds: vec![CondOrigin {
@@ -1732,18 +1795,13 @@ pub fn generate_with_project(
                             declaration_file: em.is_inherited.then(|| declaration.path.clone()),
                             line: m.line,
                             end_line: m.end_line,
-                            module: c
-                                .path
-                                .rsplit_once("/src/")
-                                .map(|(prefix, _)| prefix.rsplit('/').next().unwrap_or(prefix))
+                            module: module_path
+                                .rsplit('/')
+                                .next()
+                                .filter(|name| !name.is_empty())
                                 .unwrap_or("项目")
                                 .to_string(),
-                            module_path: c
-                                .path
-                                .rsplit_once("/src/")
-                                .map(|(prefix, _)| prefix)
-                                .unwrap_or("")
-                                .to_string(),
+                            module_path,
                             package: c.package.clone(),
                             controller: c.name.clone(),
                             controller_name: op["x-apifox-folder"]
@@ -1764,12 +1822,53 @@ pub fn generate_with_project(
             }
         }
     }
+    // 只在同路径同方法的模块间匹配镜像。等所有条件变体就绪后再判断，避免依赖扫描顺序。
+    let mut mirrors = HashSet::new();
+    for ((path, method), modules) in route_entries {
+        if modules.len() < 2 {
+            continue;
+        }
+        let verb = method.to_ascii_uppercase();
+        for (client, controller) in mirror_pairs(&modules) {
+            mirrors.insert(client);
+            let msg = format!(
+                "重复路由 {verb} {path}：Feign 声明与控制器实现重复，已保留控制器声明（{}），忽略 Feign 声明（{}）",
+                endpoints[controller].file, endpoints[client].file
+            );
+            schemas.notices.insert(msg.clone());
+            endpoint_meta[controller].1.insert(msg);
+        }
+        let mut kept = modules
+            .values()
+            .map(|entry| entry.index)
+            .filter(|idx| !mirrors.contains(idx))
+            .collect::<Vec<_>>();
+        kept.sort_unstable();
+        if let Some((&first, rest)) = kept.split_first() {
+            for &idx in rest {
+                let ep = &endpoints[idx];
+                let module = if ep.module_path.is_empty() {
+                    "根项目"
+                } else {
+                    &ep.module_path
+                };
+                let msg = format!(
+                    "不同模块存在相同路由 {verb} {path}：合并文档保留先扫到的声明（{}），{} 仍保留在模块 {module}。同步到同一 Apifox 模块时，路径前缀拼接后仍相同会阻止上传",
+                    endpoints[first].file, ep.file
+                );
+                schemas.notices.insert(msg.clone());
+                endpoint_meta[idx].1.insert(msg);
+            }
+        }
+    }
+    remove_mirrors(&mut endpoints, &mirrors);
+    remove_mirrors(&mut endpoint_meta, &mirrors);
     let names = schemas.export_names();
-    crate::schema::rename_refs(&mut paths, &names);
     for endpoint in &mut endpoints {
         crate::schema::rename_refs(&mut endpoint.operation, &names);
     }
-    let components: BTreeMap<_, _> = schemas
+    let paths = merged_paths(&endpoints);
+    let mut components: BTreeMap<_, _> = schemas
         .components
         .into_iter()
         .map(|(key, mut value)| {
@@ -1796,9 +1895,11 @@ pub fn generate_with_project(
         let final_name = names.get(&key).cloned().unwrap_or(key);
         mapped_notices.entry(final_name).or_default().extend(msgs);
     }
-    let mut warnings: Vec<_> = schemas.warnings.into_iter().collect();
+    let mut warnings: BTreeSet<String> = unscoped_warnings;
+    let mut notices: BTreeSet<String> = BTreeSet::new();
     let has_component_diagnostics = !mapped_warnings.is_empty() || !mapped_notices.is_empty();
-    let schema_refs: HashMap<&str, Vec<&str>> = if has_component_diagnostics {
+    let schema_refs: HashMap<&str, Vec<&str>> = if has_component_diagnostics || !mirrors.is_empty()
+    {
         components
             .iter()
             .map(|(name, schema)| {
@@ -1818,7 +1919,6 @@ pub fn generate_with_project(
                     .contains(&format!("{{{}}}", p["name"].as_str().unwrap_or("")))
             {
                 let msg = format!("路径参数 {} 与路由 {} 不匹配", p["name"], ep.path);
-                warnings.push(msg.clone());
                 ep_w.insert(msg);
             }
         }
@@ -1859,15 +1959,43 @@ pub fn generate_with_project(
                 }
             }
         }
+        warnings.extend(ep_w.iter().cloned());
+        notices.extend(ep_n.iter().cloned());
         ep.warnings = ep_w.into_iter().collect();
         ep.notices = ep_n.into_iter().collect();
+    }
+    if !mirrors.is_empty() {
+        let referenced: HashSet<String> = {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: Vec<&str> = Vec::new();
+            for ep in &endpoints {
+                let mut refs = Vec::new();
+                collect_direct_refs(&ep.operation, &mut refs);
+                for r in refs {
+                    if visited.insert(r) {
+                        queue.push(r);
+                    }
+                }
+            }
+            while let Some(curr) = queue.pop() {
+                if let Some(nexts) = schema_refs.get(curr) {
+                    for &next in nexts {
+                        if visited.insert(next) {
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+            visited.into_iter().map(str::to_owned).collect()
+        };
+        components.retain(|name, _| referenced.contains(name));
     }
     Export {
         detected_url: project.debug_url(),
         document: json!({"openapi":"3.0.3","info":{"title":title,"version":"1.0.0"},"paths":paths,"components":{"schemas":components}}),
         endpoints,
-        warnings,
-        notices: schemas.notices.into_iter().collect(),
+        warnings: warnings.into_iter().collect(),
+        notices: notices.into_iter().collect(),
         rule_prefixes: BTreeMap::new(),
     }
 }

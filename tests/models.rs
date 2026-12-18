@@ -1729,6 +1729,371 @@ class Payload { public String name; }
 }
 
 #[test]
+fn jdk_and_joda_temporal_types_use_string_schemas_without_hiding_business_types() {
+    let result = export(&[
+        (
+            "Api.java",
+            r#"package demo;
+import java.time.*;
+import java.time.Period;
+import java.time.Duration;
+import java.time.YearMonth;
+import java.time.MonthDay;
+import java.util.*;
+import org.joda.time.*;
+import javax.xml.datatype.XMLGregorianCalendar;
+@RestController @RequestMapping("/api") class Api {
+  @GetMapping("/span") public Span get() { return null; }
+}
+class Span {
+  private YearMonth month;
+  private java.time.YearMonth qualified;
+  private Year year;
+  private MonthDay monthDay;
+  private Duration length;
+  private Period window;
+  private Month monthEnum;
+  private DayOfWeek weekday;
+  private ZoneId zone;
+  private ZoneOffset offset;
+  private Calendar calendar;
+  private XMLGregorianCalendar xml;
+  private DateTime joda;
+  private ReadableDateTime readable;
+}
+"#,
+        ),
+        (
+            "Fiscal.java",
+            r#"package billing;
+@RestController @RequestMapping("/billing") class FiscalApi {
+  @GetMapping("/fiscal") public Fiscal getFiscal() { return null; }
+}
+class Fiscal { private Period fiscal; private Date local; private java.time.LocalDate start; }
+class Date { private int day; }
+class Period { private int year; }
+"#,
+        ),
+    ]);
+    assert!(
+        result.warnings.iter().all(|w| !w.contains("无法解析类型")),
+        "{:?}",
+        result.warnings
+    );
+    let doc = &result.document;
+    let span = follow(
+        doc,
+        &doc["paths"]["/api/span"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    );
+    assert_eq!(
+        span["properties"]["month"],
+        json!({"type": "string", "format": "year-month"})
+    );
+    assert_eq!(span["properties"]["qualified"], span["properties"]["month"]);
+    assert_eq!(span["properties"]["year"]["type"], "string");
+    assert!(span["properties"]["year"].get("format").is_none());
+    assert_eq!(span["properties"]["monthDay"]["type"], "string");
+    assert_eq!(
+        span["properties"]["length"],
+        json!({"type": "string", "format": "duration"})
+    );
+    assert_eq!(span["properties"]["window"]["type"], "string");
+    assert_eq!(span["properties"]["monthEnum"]["type"], "string");
+    assert_eq!(span["properties"]["weekday"]["type"], "string");
+    assert_eq!(span["properties"]["zone"]["type"], "string");
+    assert_eq!(span["properties"]["offset"]["type"], "string");
+    assert_eq!(
+        span["properties"]["calendar"],
+        json!({"type": "string", "format": "date-time"})
+    );
+    assert_eq!(span["properties"]["xml"], span["properties"]["calendar"]);
+    assert_eq!(span["properties"]["joda"], span["properties"]["calendar"]);
+    assert_eq!(
+        span["properties"]["readable"],
+        span["properties"]["calendar"]
+    );
+    let fiscal = follow(
+        doc,
+        &doc["paths"]["/billing/fiscal"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"],
+    );
+    assert_eq!(
+        follow(doc, &fiscal["properties"]["local"])["properties"]["day"]["type"],
+        "integer"
+    );
+    assert_eq!(fiscal["properties"]["start"]["format"], "date");
+    assert_eq!(
+        follow(doc, &fiscal["properties"]["fiscal"])["properties"]["year"]["type"],
+        "integer"
+    );
+}
+
+#[test]
+fn later_module_overloads_do_not_replace_the_first_operation() {
+    let classes = [
+        (
+            "a/src/main/java/A.java",
+            r#"@RestController class A { @GetMapping("/x") public String get(){return null;} }"#,
+        ),
+        (
+            "b/src/main/java/B.java",
+            r#"@RestController class B {
+            @GetMapping(value="/x", params="v=1") public int first(){return 1;}
+            @GetMapping(value="/x", params="v=2") public int second(){return 2;}
+        }"#,
+        ),
+    ]
+    .iter()
+    .flat_map(|(path, code)| source::parse(path, code))
+    .collect::<Vec<_>>();
+    let result = generate(&classes, &Scope::default(), "测试");
+    assert_eq!(result.endpoints.len(), 2);
+    assert_eq!(
+        result.document["paths"]["/x"]["get"],
+        result.endpoints[0].operation
+    );
+    assert!(result.notices.iter().any(|n| n.contains("条件重载")));
+    let locations = apifox_helper_openidea::openapi::list_endpoints(&classes, &Default::default());
+    assert_eq!(locations.len(), 2);
+    assert!(locations[1].file.starts_with("b/"));
+}
+
+#[test]
+fn platform_types_stay_open_and_business_types_keep_their_fields() {
+    let result = export(&[(
+        "Api.java",
+        r#"package demo;
+        import java.awt.Rectangle;
+        @RestController class Api { @GetMapping("/x") public Payload get(){return null;} }
+        class Payload { public java.awt.Point raw; public Rectangle box; public Point business; public Missing unknown; }
+        class Point { public String label; }
+    "#,
+    )]);
+    let doc = &result.document;
+    let fields = &doc["components"]["schemas"]["Payload"]["properties"];
+    for field in ["raw", "box"] {
+        assert!(fields[field]["x-apifox-unresolved"].is_string());
+        assert!(fields[field].get("properties").is_none());
+    }
+    assert_eq!(
+        follow(doc, &fields["business"])["properties"]["label"]["type"],
+        "string"
+    );
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.contains("平台类型 java.awt."))
+            .count(),
+        2
+    );
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("Missing") && !w.contains("平台类型"))
+    );
+}
+
+#[test]
+fn controllers_in_different_modules_keep_the_same_route() {
+    let result = export(&[
+        (
+            "video/video-web/src/main/java/VideoCommentController.java",
+            r#"package video.web;
+@RestController class VideoCommentController {
+  @GetMapping("/comment/commentDetail") public void detail() {}
+}
+"#,
+        ),
+        (
+            "video/video-app/src/main/java/AppCommentController.java",
+            r#"package video.app;
+@RestController class AppCommentController {
+  @GetMapping("/comment/commentDetail") public void detail() {}
+}
+"#,
+        ),
+    ]);
+    assert_eq!(result.endpoints.len(), 2, "{:?}", result.endpoints);
+    assert!(
+        result.warnings.iter().all(|w| !w.contains("保留首个声明")),
+        "{:?}",
+        result.warnings
+    );
+    assert!(
+        result
+            .notices
+            .iter()
+            .any(|n| n.contains("不同模块存在相同路由") && n.contains("video/video-app")),
+        "{:?}",
+        result.notices
+    );
+    assert!(result.document["paths"]["/comment/commentDetail"]["get"].is_object());
+    let operation_id = result.document["paths"]["/comment/commentDetail"]["get"]["operationId"]
+        .as_str()
+        .unwrap();
+    assert!(
+        result.endpoints.iter().any(|ep| {
+            ep.module_path == "video/video-web" && ep.operation["operationId"] == operation_id
+        }),
+        "合并文档应保留先扫到的 video-web 声明"
+    );
+    assert!(
+        result
+            .endpoints
+            .iter()
+            .any(|ep| ep.module_path == "video/video-app")
+    );
+}
+
+#[test]
+fn cross_module_feign_mirror_still_keeps_the_controller() {
+    let feign = r#"package video.api;
+@FeignClient(name = "video")
+interface VideoClient {
+  @GetMapping("/comment/commentDetail") void detail();
+}
+"#;
+    let controller = r#"package video.web;
+@RestController class VideoCommentController {
+  @GetMapping("/comment/commentDetail") public void detail() {}
+}
+"#;
+    for (files, kept) in [
+        (
+            [
+                ("video/video-api/src/main/java/VideoClient.java", feign),
+                (
+                    "video/video-web/src/main/java/VideoCommentController.java",
+                    controller,
+                ),
+            ],
+            "VideoCommentController.java",
+        ),
+        (
+            [
+                (
+                    "video/video-web/src/main/java/VideoCommentController.java",
+                    controller,
+                ),
+                ("video/video-api/src/main/java/VideoClient.java", feign),
+            ],
+            "VideoCommentController.java",
+        ),
+    ] {
+        let classes = files
+            .iter()
+            .flat_map(|(p, s)| source::parse(p, s))
+            .collect::<Vec<_>>();
+        let listed = apifox_helper_openidea::openapi::list_endpoints(&classes, &Default::default());
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].file.contains(kept));
+        let result = export(&files);
+        assert_eq!(result.endpoints.len(), 1, "{:?}", result.endpoints);
+        assert!(
+            result.endpoints[0].file.contains(kept),
+            "{}",
+            result.endpoints[0].file
+        );
+        assert!(
+            result.warnings.iter().all(|w| !w.contains("保留首个声明")),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.contains("Feign 声明与控制器实现重复")),
+            "{:?}",
+            result.notices
+        );
+    }
+}
+
+#[test]
+fn cross_module_feign_mirror_does_not_leak_warnings_notices_or_schemas() {
+    let feign = r#"package video.api;
+import com.fasterxml.jackson.databind.JsonNode;
+@FeignClient(name = "video")
+interface VideoClient {
+  @GetMapping("/comment/commentDetail") FeignOnlyDto detail();
+}
+class FeignOnlyDto {
+  public MissingFeignField missing;
+  public JsonNode extra;
+}
+"#;
+    let controller = r#"package video.web;
+@RestController class VideoCommentController {
+  @GetMapping("/comment/commentDetail") public WebDetail detail() { return null; }
+}
+class WebDetail {
+  public String id;
+}
+"#;
+    let order = r#"package order.web;
+@RestController class OrderController {
+  @GetMapping("/orders") public String list() { return null; }
+}
+"#;
+    for files in [
+        [
+            ("video/video-api/src/main/java/VideoClient.java", feign),
+            (
+                "video/video-web/src/main/java/VideoCommentController.java",
+                controller,
+            ),
+            ("order/order-web/src/main/java/OrderController.java", order),
+        ],
+        [
+            (
+                "video/video-web/src/main/java/VideoCommentController.java",
+                controller,
+            ),
+            ("video/video-api/src/main/java/VideoClient.java", feign),
+            ("order/order-web/src/main/java/OrderController.java", order),
+        ],
+    ] {
+        let result = export(&files);
+        assert_eq!(result.endpoints.len(), 2, "{:?}", result.endpoints);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.contains("Feign 声明与控制器实现重复")),
+            "{:?}",
+            result.notices
+        );
+        assert!(
+            result.notices.iter().all(|n| !n.contains("JsonNode")),
+            "{:?}",
+            result.notices
+        );
+        let schemas = result.document["components"]["schemas"]
+            .as_object()
+            .unwrap();
+        assert!(schemas.contains_key("WebDetail"), "{schemas:?}");
+        assert!(!schemas.contains_key("FeignOnlyDto"), "{schemas:?}");
+
+        let order_id = result
+            .endpoints
+            .iter()
+            .find(|ep| ep.controller == "OrderController")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = apifox_helper_openidea::plugin::filter_export(result, &[order_id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        assert!(filtered.notices.is_empty(), "{:?}", filtered.notices);
+    }
+}
+
+#[test]
 fn overlapping_conditional_overload_still_reports_duplicate_route_error() {
     let result = export(&[(
         "ConflictController.java",

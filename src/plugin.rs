@@ -944,10 +944,13 @@ fn batch_label(target: Option<u64>, endpoints: &[&openapi::Endpoint]) -> String 
     format!("{local} → {remote}")
 }
 
-/// 只保留 paths 可达的数据模型，避免分批或筛选上传时改变其他接口使用的模型。
-fn prune_unreferenced_schemas(document: &mut Value) {
+/// 同一路由可能对应多个模块，分批之前必须从全部选中操作追踪引用。
+fn prune_unreferenced_schemas<'a>(
+    document: &mut Value,
+    endpoints: impl IntoIterator<Item = &'a openapi::Endpoint>,
+) {
     let mut needed = BTreeSet::new();
-    let mut pending: Vec<&Value> = vec![&document["paths"]];
+    let mut pending: Vec<&Value> = endpoints.into_iter().map(|ep| &ep.operation).collect();
     let schemas_map = document["components"]["schemas"].as_object();
     while let Some(value) = pending.pop() {
         match value {
@@ -976,32 +979,28 @@ fn prune_unreferenced_schemas(document: &mut Value) {
 pub fn upload_batches(config: &Config, export: &Export) -> Result<Vec<UploadBatch>, Error> {
     let mut groups: std::collections::BTreeMap<Option<u64>, Vec<&openapi::Endpoint>> =
         std::collections::BTreeMap::new();
-    let mut prefixed = false;
     for ep in &export.endpoints {
         let target = config.module_settings.get(&ep.module_path);
         let mapped_module = match target {
             Some(t) => t.module_id()?,
             None => None,
         };
-        prefixed |=
-            !effective_upload_prefix(config, &export.rule_prefixes, &ep.module_path).is_empty();
         groups
             .entry(mapped_module.or(config.module))
             .or_default()
             .push(ep);
     }
-    if groups.len() <= 1 && !prefixed && groups.keys().next().is_none_or(|t| *t == config.module) {
-        let endpoints: Vec<&openapi::Endpoint> = export.endpoints.iter().collect();
-        return Ok(vec![UploadBatch {
-            config: config.clone(),
-            document: export.document.clone(),
-            label: batch_label(config.module, &endpoints),
-            endpoint_count: endpoints.len(),
-            prefixes: Vec::new(),
-        }]);
+    if groups.is_empty() {
+        groups.insert(config.module, Vec::new());
     }
+    let single = groups.len() == 1;
     let mut batches = Vec::new();
     for (target, endpoints) in groups {
+        let reuse_document = single
+            && target == config.module
+            && endpoints.iter().all(|ep| {
+                effective_upload_prefix(config, &export.rule_prefixes, &ep.module_path).is_empty()
+            });
         let mut paths = json!({});
         let mut prefixes = BTreeSet::new();
         let mut seen_routes: std::collections::BTreeMap<(String, String), String> =
@@ -1013,25 +1012,22 @@ pub fn upload_batches(config: &Config, export: &Export) -> Result<Vec<UploadBatc
             }
             let path = join_upload_path(prefix, &ep.path);
             let method = ep.method.to_lowercase();
-            let owner = if ep.module_path.is_empty() {
-                ep.handler.clone()
-            } else {
-                format!("{}（{}）", ep.handler, ep.module_path)
-            };
+            let owner = endpoint_route_owner(ep);
             if let Some(prev) = seen_routes.insert((path.clone(), method.clone()), owner.clone()) {
                 return Err(Error::Invalid(format!(
                     "按模块映射拼接路径前缀后发生路由冲突：{} {}（{} 与 {}），请调整路径前缀或目标 Apifox 模块后再同步",
                     ep.method, path, prev, owner
                 )));
             }
-            if paths[&path].is_null() {
-                paths[&path] = json!({});
+            if !reuse_document {
+                paths[&path][method] = ep.operation.clone();
             }
-            paths[&path][method] = ep.operation.clone();
         }
         let mut document = export.document.clone();
-        document["paths"] = paths;
-        prune_unreferenced_schemas(&mut document);
+        if !reuse_document {
+            document["paths"] = paths;
+            prune_unreferenced_schemas(&mut document, endpoints.iter().copied());
+        }
         let mut batch_config = config.clone();
         batch_config.module = target;
         batches.push(UploadBatch {
@@ -1043,6 +1039,14 @@ pub fn upload_batches(config: &Config, export: &Export) -> Result<Vec<UploadBatc
         });
     }
     Ok(batches)
+}
+
+fn endpoint_route_owner(ep: &openapi::Endpoint) -> String {
+    if ep.module_path.is_empty() {
+        ep.handler.clone()
+    } else {
+        format!("{}（{}）", ep.handler, ep.module_path)
+    }
 }
 
 fn run_upload_batches(batches: &[UploadBatch], task: Option<&host::Task>) -> Result<String, Error> {
@@ -1104,7 +1108,7 @@ fn prepare_upload_confirmation(
         String::new()
     } else {
         format!(
-            " 注意：包含 {} 条未解析的外部/依赖类型（无本地源码，将按开放对象结构上传，首条：{}），若 Apifox 服务端已有手工字段且开启覆盖策略可能被覆盖。",
+            " 注意：包含 {} 条未解析类型（将按开放对象结构上传，首条：{}），若 Apifox 服务端已有手工字段且开启覆盖策略可能被覆盖。",
             unresolved.len(),
             unresolved[0]
         )
@@ -2180,16 +2184,8 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
     if endpoints.is_empty() {
         return Err("请至少选择一个接口".into());
     }
-    let mut paths = json!({});
-    for ep in &endpoints {
-        if paths[&ep.path].is_null() {
-            paths[&ep.path] = json!({});
-        }
-        paths[&ep.path][ep.method.to_lowercase()] = ep.operation.clone();
-    }
-    export.document["paths"] = paths;
-    // 只同步所选接口可达的模型，避免改变其他接口使用的模型。
-    prune_unreferenced_schemas(&mut export.document);
+    export.document["paths"] = openapi::merged_paths(&endpoints);
+    prune_unreferenced_schemas(&mut export.document, &endpoints);
     if endpoints.len() < total {
         let scoped_warnings: BTreeSet<_> = export
             .endpoints

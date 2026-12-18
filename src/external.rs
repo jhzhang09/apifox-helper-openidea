@@ -2,7 +2,7 @@
 use crate::{
     classfile::{self, DEFAULT_MAX_ENTRY_BYTES, ZipIndex},
     openapi::Scope,
-    schema::{ClassIndex, ResolveOutcome, Schemas, Type},
+    schema::{ClassIndex, ResolveOutcome, Schemas, Type, is_platform_type, temporal_format},
     source::{self, Class, has},
 };
 use openidea_plugin::{Error, host};
@@ -239,15 +239,6 @@ fn is_builtin_or_jdk_type(name: &str) -> bool {
             | "MultipartFile"
             | "File"
             | "InputStream"
-            | "LocalDate"
-            | "LocalDateTime"
-            | "OffsetDateTime"
-            | "ZonedDateTime"
-            | "LocalTime"
-            | "OffsetTime"
-            | "Date"
-            | "Instant"
-            | "Timestamp"
             | "UUID"
             | "HttpServletRequest"
             | "HttpServletResponse"
@@ -283,36 +274,62 @@ fn is_builtin_or_jdk_type(name: &str) -> bool {
 }
 
 fn is_ignored_external_package(fqn: &str) -> bool {
-    [
-        "java.",
-        "javax.",
-        "jakarta.",
-        "sun.",
-        "com.sun.",
-        "jdk.",
-        "kotlin.",
-        "kotlinx.",
-        "scala.",
-        "reactor.core.",
-        "org.reactivestreams.",
-        "org.springframework.http.codec.multipart.",
-        "org.springframework.web.multipart.",
-        "org.springframework.web.server.",
-        "org.springframework.data.util.Pair",
-        "org.springframework.core.io.",
-        "org.springframework.web.servlet.mvc.method.annotation.SseEmitter",
-        "cn.hutool.core.lang.tree.Tree",
-        "cn.hutool.core.lang.Dict",
-        "cn.hutool.json.",
-        "com.alibaba.fastjson.",
-        "com.alibaba.fastjson2.",
-        "org.json.",
-        "com.fasterxml.jackson.databind.JsonNode",
-        "com.fasterxml.jackson.databind.node.",
-        "com.google.gson.Json",
-    ]
-    .iter()
-    .any(|prefix| fqn.starts_with(prefix))
+    is_platform_type(fqn)
+        || temporal_format(fqn).is_some()
+        || [
+            "reactor.core.",
+            "org.reactivestreams.",
+            "org.springframework.http.codec.multipart.",
+            "org.springframework.web.multipart.",
+            "org.springframework.web.server.",
+            "org.springframework.data.util.Pair",
+            "org.springframework.core.io.",
+            "org.springframework.web.servlet.mvc.method.annotation.SseEmitter",
+            "cn.hutool.core.lang.tree.Tree",
+            "cn.hutool.core.lang.Dict",
+            "cn.hutool.json.",
+            "com.alibaba.fastjson.",
+            "com.alibaba.fastjson2.",
+            "org.json.",
+            "com.fasterxml.jackson.databind.JsonNode",
+            "com.fasterxml.jackson.databind.node.",
+            "com.google.gson.Json",
+        ]
+        .iter()
+        .any(|prefix| fqn.starts_with(prefix))
+}
+
+/// 源码包的通配导入不能证明某个简单名属于平台。仅用同一 JAR 中同名字段的
+/// 字节码签名补全名称，保留源码注释、泛型和业务类的原始声明。
+fn bind_platform_imports(source: &mut Class, binary: &Class) {
+    fn bind(ty: &Type, compiled: &Type, imports: &mut Vec<String>) {
+        if ty.simple() != compiled.simple() || ty.array != compiled.array {
+            return;
+        }
+        if ty.name == ty.simple()
+            && is_platform_type(&compiled.name)
+            && let Some((pkg, _)) = compiled.name.rsplit_once('.')
+            && imports.iter().any(|i| i.strip_suffix(".*") == Some(pkg))
+            && !imports
+                .iter()
+                .any(|i| i.rsplit('.').next() == Some(ty.simple()))
+        {
+            imports.push(compiled.name.clone());
+        }
+        for (arg, bound) in ty.args.iter().zip(&compiled.args) {
+            bind(arg, bound, imports);
+        }
+    }
+    let fields: HashMap<_, _> = binary.fields.iter().map(|f| (&f.name, &f.ty)).collect();
+    for field in &source.fields {
+        if let Some(compiled) = fields.get(&field.name) {
+            bind(
+                &Type::parse(&field.ty),
+                &Type::parse(compiled),
+                &mut source.imports,
+            );
+        }
+    }
 }
 
 struct MissingFqns {
@@ -453,6 +470,9 @@ fn collect_type_candidates<'a>(
     }
 
     let ext = Schemas::external_name(name, ctx);
+    if temporal_format(&ext).is_some() {
+        return;
+    }
     let mut candidates = Vec::new();
     let is_qualified_pkg =
         ext.contains('.') && !ext.chars().next().is_some_and(|c| c.is_ascii_uppercase());
@@ -1378,7 +1398,21 @@ impl JarCache {
                             classfile::synthesize_interface_fields(c);
                         }
                     }
-                    if parsed.iter().any(|c| c.qualified() == fqn) {
+                    if let Some(class) = parsed.iter_mut().find(|c| c.qualified() == fqn) {
+                        if class
+                            .imports
+                            .iter()
+                            .any(|i| i.ends_with(".*") && is_platform_type(i))
+                            && let Some(bytes) = jar.main_index.read_entry(
+                                &jar.main_bytes,
+                                matched_class_entry,
+                                DEFAULT_MAX_ENTRY_BYTES,
+                            )
+                            && let Some(binary) = classfile::parse_classfile(&bytes, &label)
+                            && binary.qualified() == fqn
+                        {
+                            bind_platform_imports(class, &binary);
+                        }
                         return Some(parsed);
                     }
                 }

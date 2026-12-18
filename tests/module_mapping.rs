@@ -403,6 +403,107 @@ fn upload_batches_handle_root_path_pruning_and_route_collisions() {
 }
 
 #[test]
+fn same_route_in_different_modules_uploads_when_targets_or_prefixes_differ() {
+    let h = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    let controller = |pkg, dto| {
+        format!(
+            "package {pkg}; @RestController class C {{ @GetMapping(\"/comment/commentDetail\") public {dto} detail(){{return null;}} }} class {dto} {{ public int id; }}"
+        )
+    };
+    h.add_file(
+        "video/video-web/src/main/java/VideoCommentController.java",
+        &controller("video.web", "WebDetail"),
+    );
+    h.add_file(
+        "video/video-app/src/main/java/AppCommentController.java",
+        &controller("video.app", "AppDetail"),
+    );
+    let export = scan(&h.invocation(), "project").unwrap();
+    assert_eq!(export.endpoints.len(), 2);
+
+    let ids: Vec<_> = export
+        .endpoints
+        .iter()
+        .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+        .collect();
+    let export = apifox_helper_openidea::plugin::filter_export(export, &ids).unwrap();
+    assert_eq!(
+        export.document["paths"]["/comment/commentDetail"]["get"]["operationId"],
+        ids[0]
+    );
+    let check = |doc: &Value, prefix: &str, dto: &str| {
+        let path = format!("{prefix}/comment/commentDetail");
+        let reference =
+            doc["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .as_str()
+                .unwrap();
+        assert_eq!(reference, format!("#/components/schemas/{dto}"));
+        assert_eq!(
+            doc.pointer(&reference[1..]).unwrap()["properties"]["id"]["type"],
+            "integer"
+        );
+    };
+
+    let blocked = Config {
+        project_id: "123".into(),
+        ..Default::default()
+    };
+    let err = upload_batches(&blocked, &export).err().unwrap().to_string();
+    assert!(err.contains("路由冲突"), "{err}");
+    assert!(err.contains("GET /comment/commentDetail"), "{err}");
+
+    let mut split = blocked.clone();
+    split.module_settings.insert(
+        "video/video-web".into(),
+        ModuleTarget {
+            apifox_module: Some("11".into()),
+            prefix: String::new(),
+        },
+    );
+    split.module_settings.insert(
+        "video/video-app".into(),
+        ModuleTarget {
+            apifox_module: Some("22".into()),
+            prefix: String::new(),
+        },
+    );
+    let batches = upload_batches(&split, &export).unwrap();
+    assert_eq!(batches.len(), 2);
+    check(&batches[0].document, "", "WebDetail");
+    check(&batches[1].document, "", "AppDetail");
+    for batch in &batches {
+        assert_eq!(
+            batch.document["components"]["schemas"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    let mut prefixed = blocked.clone();
+    prefixed.module_settings.insert(
+        "video/video-web".into(),
+        ModuleTarget {
+            apifox_module: Some("11".into()),
+            prefix: "/web".into(),
+        },
+    );
+    prefixed.module_settings.insert(
+        "video/video-app".into(),
+        ModuleTarget {
+            apifox_module: Some("11".into()),
+            prefix: "/app".into(),
+        },
+    );
+    let batches = upload_batches(&prefixed, &export).unwrap();
+    assert_eq!(batches.len(), 1);
+    check(&batches[0].document, "/web", "WebDetail");
+    check(&batches[0].document, "/app", "AppDetail");
+}
+
+#[test]
 fn panel_lists_modules_and_executes_batch_upload_and_failure_reporting() {
     let h = multi_module_host();
     h.set_secret("apifox_token", "test-token-only");

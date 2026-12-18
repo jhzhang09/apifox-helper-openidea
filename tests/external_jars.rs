@@ -1881,3 +1881,67 @@ public class Controller {
         assert!(props.get("legacyName").is_none(), "props: {props}");
     }
 }
+
+#[test]
+fn source_jar_wildcard_platform_fields_use_binary_identity_without_guessing_properties() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "storage",
+        "fs.read:/mock-m2",
+        "fs.write:/mock-m2",
+    ]);
+    let base = "/mock-m2/org/review/api-dto/1.0/api-dto-1.0";
+    let binary = build_simple_classfile(
+        "org/review/dto/Item",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[(
+            "points",
+            "Ljava/util/List;",
+            Some("Ljava/util/List<Ljava/awt/Point;>;"),
+            None,
+        )],
+        &[],
+    );
+    let source = b"package org.review.dto; import java.awt.*; import java.util.List; public class Item { public List<Point> points; public String sourceOnly; }";
+    write_external_bytes(
+        &h,
+        &format!("{base}.jar"),
+        &build_zip(&[("org/review/dto/Item.class", &binary, false)]),
+    );
+    write_external_bytes(
+        &h,
+        &format!("{base}-sources.jar"),
+        &build_zip(&[("org/review/dto/Item.java", source, false)]),
+    );
+    h.add_file("pom.xml", "<project><groupId>demo</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>org.review</groupId><artifactId>api-dto</artifactId><version>1.0</version></dependency></dependencies></project>");
+    let mut classes = source::parse(
+        "Api.java",
+        r#"package demo;
+        @RestController class Api { @GetMapping("/item") public org.review.dto.Item item(){return null;} }
+        class Point { public int unrelated; }
+    "#,
+    );
+    let res = resolve_external_classes_with_roots(
+        &h.invocation().project().unwrap(),
+        "/project",
+        &classes,
+        &Scope::default(),
+        &["/mock-m2"],
+    );
+    classes.extend(res.classes);
+    let result = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("平台类型 java.awt.Point")),
+        "{:?}",
+        result.warnings
+    );
+    let props = &result.document["components"]["schemas"]["Item"]["properties"];
+    assert_eq!(props["sourceOnly"]["type"], "string");
+    assert!(props["points"]["items"]["x-apifox-unresolved"].is_string());
+}

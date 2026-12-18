@@ -2937,18 +2937,12 @@
           if (!modules.has(identity.modulePath))
             modules.set(identity.modulePath, identity.module);
         }
-        const extraPaths = [
-          ...Object.keys(config.module_settings || {}),
-          ...Object.keys(result?.rule_prefixes || {}),
-        ];
-        for (const [path, draft] of moduleDrafts.entries()) {
-          if (draft.mode || draft.apifoxModule || draft.prefix) {
-            extraPaths.push(path);
+        // 扫描后只展示含接口的模块。父目录规则继续参与前缀继承，隐藏的配置由草稿保留。
+        if (!result) {
+          for (const [path, draft] of moduleDrafts.entries()) {
+            if (draft.mode || draft.apifoxModule || draft.prefix)
+              modules.set(path, path.split("/").pop() || "根项目");
           }
-        }
-        for (const path of extraPaths) {
-          if (!modules.has(path))
-            modules.set(path, path.split("/").pop() || "根项目");
         }
         return [...modules.entries()].sort((a, b) => a[0].localeCompare(b[0]));
       }
