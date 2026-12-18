@@ -1115,77 +1115,246 @@ fn collect_gradle_deps(
     Ok(())
 }
 
+fn push_declared_dep(
+    out: &mut ProjectDeps,
+    group: String,
+    artifact: String,
+    version: Option<String>,
+) {
+    if let Some(v) = &version {
+        out.preferred_versions
+            .entry((group.clone(), artifact.clone()))
+            .or_insert_with(|| v.clone());
+    }
+    if out
+        .declared_deps
+        .iter()
+        .any(|(g, a, v)| g == &group && a == &artifact && v == &version)
+    {
+        return;
+    }
+    out.declared_deps.push((group, artifact, version));
+}
+
+fn is_valid_gradle_id(s: &str, require_alpha_start: bool) -> bool {
+    if s.is_empty()
+        || s.contains("..")
+        || s.ends_with(['.', '-'])
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    if require_alpha_start {
+        s.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+    } else {
+        s.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+            && s.bytes().any(|b| b.is_ascii_alphabetic())
+    }
+}
+
+fn is_dynamic_gradle_version(s: &str) -> bool {
+    if matches!(
+        s,
+        "+" | "latest.release" | "latest.integration" | "RELEASE" | "LATEST"
+    ) {
+        return true;
+    }
+    if let Some(prefix) = s.strip_suffix(".+") {
+        return !prefix.is_empty()
+            && !prefix.contains("..")
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && prefix.bytes().any(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_valid_gradle_version(s: &str, require_structured: bool) -> bool {
+    if s.is_empty()
+        || s.contains("..")
+        || s.ends_with(['.', '-', '+'])
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        || !s
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !s.bytes().any(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if require_structured {
+        s.contains('.')
+            || s.contains('-')
+            || (s.len() >= 8 && s.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        true
+    }
+}
+
+fn parse_gradle_coordinate(literal: &str) -> Option<(String, String, Option<String>)> {
+    let base = match literal.rsplit_once('@') {
+        Some((prefix, ext))
+            if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            prefix
+        }
+        _ => literal,
+    };
+    let parts: Vec<&str> = base.split(':').collect();
+    let (g, a, v) = match parts.as_slice() {
+        [g, a, v] => (*g, *a, *v),
+        [g, a, v, classifier]
+            if !classifier.is_empty()
+                && !classifier.contains("..")
+                && classifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) =>
+        {
+            (*g, *a, *v)
+        }
+        _ => return None,
+    };
+    if !is_valid_gradle_id(g, true) || !is_valid_gradle_id(a, false) {
+        return None;
+    }
+    if is_dynamic_gradle_version(v) {
+        Some((g.to_string(), a.to_string(), None))
+    } else if is_valid_gradle_version(v, !g.contains('.')) {
+        Some((g.to_string(), a.to_string(), Some(v.to_string())))
+    } else {
+        None
+    }
+}
+
+fn scan_gradle_string_literals(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            if bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                i += 3;
+                while i < bytes.len() {
+                    if bytes.get(i..i + 3) == Some(&[q, q, q]) {
+                        i += 3;
+                        break;
+                    }
+                    if bytes[i] == b'\\' && bytes.get(i + 1..i + 4) != Some(&[q, q, q]) {
+                        i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            let start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                if bytes[i] == q {
+                    out.push(text[start..i].to_string());
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out: &mut ProjectDeps) {
     if rhs.starts_with('"') || rhs.starts_with('\'') {
         let s = rhs.trim_matches(['"', '\'']);
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() == 3 {
-            out.preferred_versions
-                .entry((parts[0].to_string(), parts[1].to_string()))
-                .or_insert_with(|| parts[2].to_string());
-            out.declared_deps.push((
-                parts[0].to_string(),
-                parts[1].to_string(),
-                Some(parts[2].to_string()),
-            ));
+        if let Some((g, a, v)) = parse_gradle_coordinate(s) {
+            push_declared_dep(out, g, a, v);
         }
         return;
     }
     let find_str = |key: &str| -> Option<String> {
-        let idx = rhs.find(key)?;
-        let after = rhs[idx + key.len()..].trim_start();
-        let after = after.strip_prefix('=')?.trim_start();
-        let quote = after.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
+        let mut offset = 0;
+        while let Some(rel) = rhs[offset..].find(key) {
+            let idx = offset + rel;
+            offset = idx + key.len();
+            let boundary_ok = idx == 0
+                || rhs[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c == '{' || c == ',' || c.is_ascii_whitespace());
+            if !boundary_ok {
+                continue;
+            }
+            let after = rhs[idx + key.len()..].trim_start();
+            let Some(after) = after.strip_prefix('=') else {
+                continue;
+            };
+            let after = after.trim_start();
+            let Some(quote) = after.chars().next().filter(|&q| q == '"' || q == '\'') else {
+                continue;
+            };
+            let end = after[1..].find(quote)?;
+            return Some(after[1..1 + end].to_string());
         }
-        let end = after[1..].find(quote)?;
-        Some(after[1..1 + end].to_string())
+        None
     };
-    let Some(module) = find_str("module") else {
+    let (g, a) = if let Some(module) = find_str("module") {
+        let Some((g, a)) = module.split_once(':') else {
+            return;
+        };
+        (g.to_string(), a.to_string())
+    } else if let (Some(g), Some(a)) = (find_str("group"), find_str("name")) {
+        (g, a)
+    } else {
         return;
     };
-    let Some((g, a)) = module.split_once(':') else {
+    if !is_valid_gradle_id(&g, true) || !is_valid_gradle_id(&a, false) {
         return;
-    };
+    }
     let ver = find_str("version.ref")
         .and_then(|r| versions.get(&r).cloned())
-        .or_else(|| find_str("version"));
-    if let Some(v) = &ver {
-        out.preferred_versions
-            .entry((g.to_string(), a.to_string()))
-            .or_insert_with(|| v.clone());
-    }
-    out.declared_deps.push((g.to_string(), a.to_string(), ver));
+        .or_else(|| find_str("version"))
+        .filter(|v| !is_dynamic_gradle_version(v) && is_valid_gradle_version(v, false));
+    push_declared_dep(out, g, a, ver);
 }
 
 fn extract_gradle_coordinates(text: &str, out: &mut ProjectDeps) {
-    for quote in ['"', '\''] {
-        let mut rest = text;
-        while let Some(s) = rest.find(quote) {
-            let after = &rest[s + 1..];
-            let Some(e) = after.find(quote) else {
-                break;
-            };
-            let literal = &after[..e];
-            rest = &after[e + 1..];
-            let parts: Vec<&str> = literal.split(':').collect();
-            if parts.len() == 3
-                && parts[0].contains('.')
-                && !parts[0].contains(['$', ' ', '/'])
-                && !parts[1].contains(['$', ' ', '/'])
-                && !parts[2].contains(['$', ' ', '/'])
-                && !parts[2].is_empty()
-            {
-                out.preferred_versions
-                    .entry((parts[0].to_string(), parts[1].to_string()))
-                    .or_insert_with(|| parts[2].to_string());
-                out.declared_deps.push((
-                    parts[0].to_string(),
-                    parts[1].to_string(),
-                    Some(parts[2].to_string()),
-                ));
-            }
+    for literal in scan_gradle_string_literals(text) {
+        if let Some((g, a, v)) = parse_gradle_coordinate(&literal) {
+            push_declared_dep(out, g, a, v);
         }
     }
 }
@@ -1525,7 +1694,7 @@ impl JarCache {
             }
         }
 
-        // 2. 按包前 3 段 / 2 段扫描本地 Maven 仓库 group 目录
+        // 2. 按包前 3 段 / 2 段扫描本地 Maven / Gradle 仓库 group 目录
         let segs: Vec<&str> = pkg.split('.').collect();
         let mut group_candidates = Vec::new();
         if segs.len() >= 3 {
@@ -1537,25 +1706,55 @@ impl JarCache {
         if segs.len() >= 4 {
             group_candidates.push(segs[..4].join("."));
         }
+        // 对常见无点 groupId（如 joda-time、commons-io、dom4j）补充兜底探测候选
+        if segs.len() >= 2 && matches!(segs[0], "org" | "com" | "net" | "io") {
+            let mut push_unique = |cand: String| {
+                if !group_candidates.contains(&cand) {
+                    group_candidates.push(cand);
+                }
+            };
+            if segs.len() >= 3 {
+                push_unique(format!("{}-{}", segs[1], segs[2]));
+            }
+            if segs.len() >= 4 {
+                push_unique(format!("{}-{}", segs[2], segs[3]));
+            }
+            if segs[1].len() >= 3 {
+                push_unique(segs[1].to_string());
+            }
+        }
         for group in &group_candidates {
             for pair in self.probe_group_dir(group, &segs, deps) {
                 push_pair(pair);
             }
         }
 
-        // 3. 补充与目标包共享前缀或 artifactId 命中的声明依赖，避免加载无关依赖耗尽配额
+        // 3. 补充与目标包共享前缀、artifactId 或无点 groupId 命中的声明依赖，避免加载无关依赖耗尽配额
         let two_seg_prefix = if segs.len() >= 2 {
             Some(segs[..2].join("."))
         } else {
             None
+        };
+        let match_segs = if segs.len() >= 2
+            && matches!(segs[0], "com" | "org" | "net" | "io" | "cn" | "gov" | "edu")
+        {
+            &segs[1..]
+        } else {
+            &segs[..]
         };
         for (g, a, v) in &deps.declared_deps {
             if !(pkg == g || pkg.starts_with(&format!("{g}."))) {
                 let shares_prefix = two_seg_prefix
                     .as_deref()
                     .is_some_and(|p| g == p || g.starts_with(&format!("{p}.")));
-                let artifact_matches = segs.iter().any(|seg| seg.len() >= 3 && a.contains(seg));
-                if shares_prefix || artifact_matches {
+                let artifact_matches = match_segs
+                    .iter()
+                    .any(|seg| seg.len() >= 3 && a.contains(seg));
+                let dotless_group_matches = !g.contains('.')
+                    && match_segs
+                        .iter()
+                        .any(|seg| seg.len() >= 3 && g.contains(seg));
+                if shares_prefix || artifact_matches || dotless_group_matches {
                     for pair in self.find_artifact_jars(g, a, v.as_deref(), deps) {
                         push_pair(pair);
                     }
@@ -1654,9 +1853,10 @@ impl JarCache {
         let mut collected: Vec<(String, String, Option<String>)> = Vec::new();
         let group_path = group.replace('.', "/");
         for root in self.repo_roots.clone() {
-            // Maven 布局
+            // Maven 布局（无点 group 时 m2_group_dir 与 gradle_group_dir 同名，需区分缓存键）
             let m2_group_dir = format!("{root}/{group_path}");
-            if !self.probed_group_jars.contains_key(&m2_group_dir) {
+            let m2_cache_key = format!("m2:{m2_group_dir}");
+            if !self.probed_group_jars.contains_key(&m2_cache_key) {
                 let mut found = Vec::new();
                 if let Ok(entries) = host::fs::read_dir(&m2_group_dir) {
                     let mut artifacts: Vec<String> = entries
@@ -1705,15 +1905,16 @@ impl JarCache {
                         }
                     }
                 }
-                self.probed_group_jars.insert(m2_group_dir.clone(), found);
+                self.probed_group_jars.insert(m2_cache_key.clone(), found);
             }
-            if let Some(cached) = self.probed_group_jars.get(&m2_group_dir) {
+            if let Some(cached) = self.probed_group_jars.get(&m2_cache_key) {
                 collected.extend(cached.iter().cloned());
             }
 
             // Gradle 布局
             let gradle_group_dir = format!("{root}/{group}");
-            if !self.probed_group_jars.contains_key(&gradle_group_dir) {
+            let gradle_cache_key = format!("gradle:{gradle_group_dir}");
+            if !self.probed_group_jars.contains_key(&gradle_cache_key) {
                 let mut found = Vec::new();
                 if let Ok(entries) = host::fs::read_dir(&gradle_group_dir) {
                     let mut artifacts: Vec<String> = entries
@@ -1729,8 +1930,27 @@ impl JarCache {
                         {
                             continue;
                         }
+                        let ver = deps
+                            .preferred_versions
+                            .get(&(group.to_string(), artifact.clone()))
+                            .map(String::as_str);
                         let gradle_artifact_dir = format!("{gradle_group_dir}/{artifact}");
-                        if let Ok(ver_entries) = host::fs::read_dir(&gradle_artifact_dir) {
+                        let mut gradle_hit = false;
+                        if let Some(v) = ver {
+                            let pairs = pick_gradle_jars_in_version_dir(
+                                &format!("{gradle_artifact_dir}/{v}"),
+                                &artifact,
+                            );
+                            if !pairs.is_empty() {
+                                for (main, src) in pairs {
+                                    found.push((artifact.clone(), main, src));
+                                }
+                                gradle_hit = true;
+                            }
+                        }
+                        if !gradle_hit
+                            && let Ok(ver_entries) = host::fs::read_dir(&gradle_artifact_dir)
+                        {
                             let mut versions: Vec<String> = ver_entries
                                 .into_iter()
                                 .filter(|e| e.kind == openidea_plugin::FileKind::Directory)
@@ -1753,9 +1973,9 @@ impl JarCache {
                     }
                 }
                 self.probed_group_jars
-                    .insert(gradle_group_dir.clone(), found);
+                    .insert(gradle_cache_key.clone(), found);
             }
-            if let Some(cached) = self.probed_group_jars.get(&gradle_group_dir) {
+            if let Some(cached) = self.probed_group_jars.get(&gradle_cache_key) {
                 collected.extend(cached.iter().cloned());
             }
         }

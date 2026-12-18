@@ -1945,3 +1945,485 @@ fn source_jar_wildcard_platform_fields_use_binary_identity_without_guessing_prop
     assert_eq!(props["sourceOnly"]["type"], "string");
     assert!(props["points"]["items"]["x-apifox-unresolved"].is_string());
 }
+
+#[test]
+fn external_resolver_supports_gradle_dotless_group_coordinates_and_ignores_non_dep_literals() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "build.gradle",
+        r#"
+// don't break single-quoted parsing below
+def winPath = """C:\work\"""
+def fmt = "yyyy-MM-dd'T'HH:mm:ssZ"
+def time = "HH:mm:ss"
+def redis = "redis:localhost:6379"
+def jdbc = "jdbc:h2:mem"
+
+dependencies {
+    implementation("acme-time:acme-time:2.10.1")
+    implementation 'commons-codec:commons-codec:1.18.0'
+    implementation("acme-kit:kit-core:1.2.3@jar")
+}
+"#,
+    );
+    h.add_file(
+        "src/main/java/app/DemoController.java",
+        r#"
+package app;
+import org.acme.time.AcmeStamp;
+import org.apache.commons.codec.CodecMeta;
+import com.acme.kit.KitInfo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DemoController {
+    @GetMapping("/info")
+    public DemoOut get() { return null; }
+}
+class DemoOut {
+    private AcmeStamp stamp;
+    private CodecMeta codec;
+    private KitInfo kit;
+}
+"#,
+    );
+
+    let stamp_class = build_simple_classfile(
+        "org/acme/time/AcmeStamp",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("isoText", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let stamp_jar = build_zip(&[("org/acme/time/AcmeStamp.class", &stamp_class, false)]);
+    let stamp_src = build_zip(&[(
+        "org/acme/time/AcmeStamp.java",
+        b"package org.acme.time; public class AcmeStamp { public String isoText; }",
+        false,
+    )]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-time/acme-time/2.10.1/hash1/acme-time-2.10.1.jar",
+        &stamp_jar,
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-time/acme-time/2.10.1/hash2/acme-time-2.10.1-sources.jar",
+        &stamp_src,
+    );
+
+    let codec_class = build_simple_classfile(
+        "org/apache/commons/codec/CodecMeta",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("algorithm", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let codec_jar = build_zip(&[(
+        "org/apache/commons/codec/CodecMeta.class",
+        &codec_class,
+        false,
+    )]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/commons-codec/commons-codec/1.18.0/hash3/commons-codec-1.18.0.jar",
+        &codec_jar,
+    );
+
+    let kit_class = build_simple_classfile(
+        "com/acme/kit/KitInfo",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("version", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let kit_jar = build_zip(&[("com/acme/kit/KitInfo.class", &kit_class, false)]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-kit/kit-core/1.2.3/hash4/kit-core-1.2.3.jar",
+        &kit_jar,
+    );
+
+    let inv = h.invocation();
+    let proj = inv.project().unwrap();
+    let root = proj.root().unwrap();
+    let mut classes = Vec::new();
+    for path in proj.find_files("**/*.java", 100).unwrap() {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        classes.extend(source::parse(&rel, &proj.read_file(&path).unwrap()));
+    }
+    let res = resolve_external_classes_with_roots(
+        &proj,
+        &root,
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    assert_eq!(res.jar_count, 3);
+    assert_eq!(res.resolved_count, 3);
+    classes.extend(res.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    let schemas = &export.document["components"]["schemas"];
+    assert_eq!(
+        schemas["AcmeStamp"]["properties"]["isoText"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schemas["CodecMeta"]["properties"]["algorithm"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schemas["KitInfo"]["properties"]["version"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn external_resolver_probes_transitive_dotless_group_in_gradle_cache() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "build.gradle.kts",
+        r#"
+dependencies {
+    implementation("com.example:parent-bundle:1.0.0")
+}
+"#,
+    );
+    h.add_file(
+        "src/main/java/app/DemoController.java",
+        r#"
+package app;
+import org.acme.codec.CodecInfo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DemoController {
+    @GetMapping("/codec")
+    public CodecInfo get() { return null; }
+}
+"#,
+    );
+    let codec_class = build_simple_classfile(
+        "org/acme/codec/CodecInfo",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("charset", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let codec_jar = build_zip(&[("org/acme/codec/CodecInfo.class", &codec_class, false)]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-codec/acme-codec/1.18.0/hash1/acme-codec-1.18.0.jar",
+        &codec_jar,
+    );
+
+    let inv = h.invocation();
+    let proj = inv.project().unwrap();
+    let root = proj.root().unwrap();
+    let mut classes = Vec::new();
+    for path in proj.find_files("**/*.java", 100).unwrap() {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        classes.extend(source::parse(&rel, &proj.read_file(&path).unwrap()));
+    }
+    let res = resolve_external_classes_with_roots(
+        &proj,
+        &root,
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    assert_eq!(res.jar_count, 1);
+    assert_eq!(res.resolved_count, 1);
+    classes.extend(res.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    assert_eq!(
+        export.document["components"]["schemas"]["CodecInfo"]["properties"]["charset"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn external_resolver_supports_gradle_version_catalog_group_name_dotless() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "gradle/libs.versions.toml",
+        r#"
+[versions]
+kit = "2.0.0"
+
+[libraries]
+acme-kit = { group = "acme-kit", name = "acme-kit", version.ref = "kit" }
+acme-rename = { group = "acme-rename", name = "rename-lib", version = "1.0.0" }
+"#,
+    );
+    h.add_file(
+        "src/main/java/app/DemoController.java",
+        r#"
+package app;
+import org.acme.kit.CatalogDto;
+import org.acme.rename.RenameDto;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DemoController {
+    @GetMapping("/catalog")
+    public CatalogOut get() { return null; }
+}
+class CatalogOut {
+    private CatalogDto catalog;
+    private RenameDto renamed;
+}
+"#,
+    );
+    let dto_class = build_simple_classfile(
+        "org/acme/kit/CatalogDto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("label", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let dto_jar = build_zip(&[("org/acme/kit/CatalogDto.class", &dto_class, false)]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-kit/acme-kit/2.0.0/hash1/acme-kit-2.0.0.jar",
+        &dto_jar,
+    );
+
+    let rename_class = build_simple_classfile(
+        "org/acme/rename/RenameDto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("title", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let rename_jar = build_zip(&[("org/acme/rename/RenameDto.class", &rename_class, false)]);
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-rename/rename-lib/1.0.0/hash1/rename-lib-1.0.0.jar",
+        &rename_jar,
+    );
+
+    let inv = h.invocation();
+    let proj = inv.project().unwrap();
+    let root = proj.root().unwrap();
+    let mut classes = Vec::new();
+    for path in proj.find_files("**/*.java", 100).unwrap() {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        classes.extend(source::parse(&rel, &proj.read_file(&path).unwrap()));
+    }
+    let res = resolve_external_classes_with_roots(
+        &proj,
+        &root,
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    assert_eq!(res.jar_count, 2);
+    assert_eq!(res.resolved_count, 2);
+    classes.extend(res.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    assert_eq!(
+        export.document["components"]["schemas"]["CatalogDto"]["properties"]["label"]["type"],
+        "string"
+    );
+    assert_eq!(
+        export.document["components"]["schemas"]["RenameDto"]["properties"]["title"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn external_resolver_preserves_dynamic_gradle_versions_and_distinct_module_versions() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "module-a/build.gradle.kts",
+        r#"
+dependencies {
+    implementation("io.swagger.core.v3:swagger-models:latest.release")
+    implementation("acme-dyn:acme-dyn:+")
+    implementation("com.acme:shared-api:1.0.0")
+}
+"#,
+    );
+    h.add_file(
+        "module-b/build.gradle.kts",
+        r#"
+dependencies {
+    implementation("com.acme:shared-api:2.0.0")
+}
+"#,
+    );
+    h.add_file(
+        "src/main/java/app/DemoController.java",
+        r#"
+package app;
+import io.swagger.v3.oas.models.SpecSchema;
+import org.other.dyn.DynDto;
+import com.acme.shared.V1Dto;
+import com.acme.shared.V2Dto;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DemoController {
+    @GetMapping("/dyn")
+    public DynOut get() { return null; }
+}
+class DynOut {
+    private SpecSchema spec;
+    private DynDto dyn;
+    private V1Dto v1;
+    private V2Dto v2;
+}
+"#,
+    );
+
+    let spec_class = build_simple_classfile(
+        "io/swagger/v3/oas/models/SpecSchema",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("title", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/io.swagger.core.v3/swagger-models/2.2.20/hash1/swagger-models-2.2.20.jar",
+        &build_zip(&[(
+            "io/swagger/v3/oas/models/SpecSchema.class",
+            &spec_class,
+            false,
+        )]),
+    );
+
+    let dyn_class = build_simple_classfile(
+        "org/other/dyn/DynDto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("flag", "Z", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-dyn/acme-dyn/3.1.0/hash1/acme-dyn-3.1.0.jar",
+        &build_zip(&[("org/other/dyn/DynDto.class", &dyn_class, false)]),
+    );
+
+    let v1_class = build_simple_classfile(
+        "com/acme/shared/V1Dto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("id", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let v2_class = build_simple_classfile(
+        "com/acme/shared/V2Dto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("extra", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/com.acme/shared-api/1.0.0/hash1/shared-api-1.0.0.jar",
+        &build_zip(&[("com/acme/shared/V1Dto.class", &v1_class, false)]),
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/com.acme/shared-api/2.0.0/hash2/shared-api-2.0.0.jar",
+        &build_zip(&[
+            ("com/acme/shared/V1Dto.class", &v1_class, false),
+            ("com/acme/shared/V2Dto.class", &v2_class, false),
+        ]),
+    );
+
+    let inv = h.invocation();
+    let proj = inv.project().unwrap();
+    let root = proj.root().unwrap();
+    let mut classes = Vec::new();
+    for path in proj.find_files("**/*.java", 100).unwrap() {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        classes.extend(source::parse(&rel, &proj.read_file(&path).unwrap()));
+    }
+    let res = resolve_external_classes_with_roots(
+        &proj,
+        &root,
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    assert_eq!(res.jar_count, 4);
+    assert_eq!(res.resolved_count, 4);
+    classes.extend(res.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    let schemas = &export.document["components"]["schemas"];
+    assert_eq!(
+        schemas["SpecSchema"]["properties"]["title"]["type"],
+        "string"
+    );
+    assert_eq!(schemas["DynDto"]["properties"]["flag"]["type"], "boolean");
+    assert_eq!(schemas["V1Dto"]["properties"]["id"]["type"], "string");
+    assert_eq!(schemas["V2Dto"]["properties"]["extra"]["type"], "string");
+}

@@ -2305,3 +2305,100 @@ public class ComputedApi {
     assert!(result.warnings[0].contains("无法可靠解析 demo.ComputedEnum"));
     assert!(result.warnings[0].contains("（src/main/java/demo/ComputedEnum.java）"));
 }
+
+#[test]
+fn joda_time_types_use_string_schemas_without_hijacking_unimported_business_types() {
+    let result = export(&[
+        (
+            "JodaApi.java",
+            r#"package demo;
+import org.joda.time.*;
+import org.joda.time.ReadableDateTime;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/joda") class JodaApi {
+  @GetMapping("/all") public JodaPayload get() { return null; }
+}
+class JodaPayload {
+  private DateTime dateTime;
+  private ReadableDateTime readableDateTime;
+  private LocalDate localDate;
+  private LocalDateTime localDateTime;
+  private LocalTime localTime;
+  private Instant instant;
+  private MutableDateTime mutableDateTime;
+  private DateMidnight dateMidnight;
+  private ReadableInstant readableInstant;
+  private YearMonth yearMonth;
+  private MonthDay monthDay;
+  private Duration duration;
+  private Period period;
+  private DateTimeZone timeZone;
+}
+"#,
+        ),
+        (
+            "BizApi.java",
+            r#"package biz;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/biz") class BizApi {
+  @GetMapping("/item") public BizItem get() { return null; }
+}
+class BizItem {
+  private DateTime customDateTime;
+  private org.joda.time.DateTime jodaDateTime;
+}
+class DateTime { private long epoch; }
+"#,
+        ),
+    ]);
+    assert!(
+        result.warnings.iter().all(|w| !w.contains("无法解析类型")),
+        "{:?}",
+        result.warnings
+    );
+    let doc = &result.document;
+    let payload = follow(
+        doc,
+        &doc["paths"]["/joda/all"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    );
+    let props = &payload["properties"];
+    assert_eq!(
+        props["dateTime"],
+        json!({"type": "string", "format": "date-time"})
+    );
+    assert_eq!(props["readableDateTime"], props["dateTime"]);
+    assert_eq!(
+        props["localDate"],
+        json!({"type": "string", "format": "date"})
+    );
+    assert_eq!(props["localDateTime"], props["dateTime"]);
+    assert_eq!(props["localTime"], json!({"type": "string"}));
+    assert_eq!(props["instant"], props["dateTime"]);
+    assert_eq!(props["mutableDateTime"], props["dateTime"]);
+    assert_eq!(props["dateMidnight"], props["dateTime"]);
+    assert_eq!(props["readableInstant"], props["dateTime"]);
+    assert_eq!(
+        props["yearMonth"],
+        json!({"type": "string", "format": "year-month"})
+    );
+    assert_eq!(props["monthDay"], json!({"type": "string"}));
+    assert_eq!(
+        props["duration"],
+        json!({"type": "string", "format": "duration"})
+    );
+    assert_eq!(props["period"], json!({"type": "string"}));
+    assert_eq!(props["timeZone"], json!({"type": "string"}));
+
+    let biz = follow(
+        doc,
+        &doc["paths"]["/biz/item"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    );
+    assert_eq!(
+        follow(doc, &biz["properties"]["customDateTime"])["properties"]["epoch"]["format"],
+        "int64"
+    );
+    assert_eq!(
+        biz["properties"]["jodaDateTime"],
+        json!({"type": "string", "format": "date-time"})
+    );
+}

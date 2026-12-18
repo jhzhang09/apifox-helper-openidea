@@ -37,6 +37,18 @@ const TEMPORAL_TYPES: &[(&str, &str)] = &[
     ("javax.xml.datatype.XMLGregorianCalendar", "date-time"),
     ("org.joda.time.DateTime", "date-time"),
     ("org.joda.time.ReadableDateTime", "date-time"),
+    ("org.joda.time.LocalDate", "date"),
+    ("org.joda.time.LocalDateTime", "date-time"),
+    ("org.joda.time.LocalTime", ""),
+    ("org.joda.time.Instant", "date-time"),
+    ("org.joda.time.MutableDateTime", "date-time"),
+    ("org.joda.time.DateMidnight", "date-time"),
+    ("org.joda.time.ReadableInstant", "date-time"),
+    ("org.joda.time.YearMonth", "year-month"),
+    ("org.joda.time.MonthDay", ""),
+    ("org.joda.time.Duration", "duration"),
+    ("org.joda.time.Period", ""),
+    ("org.joda.time.DateTimeZone", ""),
 ];
 
 pub(crate) fn temporal_format(name: &str) -> Option<&'static str> {
