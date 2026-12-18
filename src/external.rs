@@ -1126,14 +1126,11 @@ fn push_declared_dep(
             .entry((group.clone(), artifact.clone()))
             .or_insert_with(|| v.clone());
     }
-    if let Some(existing) = out
+    if out
         .declared_deps
-        .iter_mut()
-        .find(|(g, a, _)| g == &group && a == &artifact)
+        .iter()
+        .any(|(g, a, v)| g == &group && a == &artifact && v == &version)
     {
-        if existing.2.is_none() && version.is_some() {
-            existing.2 = version;
-        }
         return;
     }
     out.declared_deps.push((group, artifact, version));
@@ -1161,10 +1158,28 @@ fn is_valid_gradle_id(s: &str, require_alpha_start: bool) -> bool {
     }
 }
 
+fn is_dynamic_gradle_version(s: &str) -> bool {
+    if matches!(
+        s,
+        "+" | "latest.release" | "latest.integration" | "RELEASE" | "LATEST"
+    ) {
+        return true;
+    }
+    if let Some(prefix) = s.strip_suffix(".+") {
+        return !prefix.is_empty()
+            && !prefix.contains("..")
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && prefix.bytes().any(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 fn is_valid_gradle_version(s: &str, require_structured: bool) -> bool {
     if s.is_empty()
         || s.contains("..")
-        || s.ends_with(['.', '-'])
+        || s.ends_with(['.', '-', '+'])
         || !s
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
@@ -1185,7 +1200,7 @@ fn is_valid_gradle_version(s: &str, require_structured: bool) -> bool {
     }
 }
 
-fn parse_gradle_coordinate(literal: &str) -> Option<(String, String, String)> {
+fn parse_gradle_coordinate(literal: &str) -> Option<(String, String, Option<String>)> {
     let base = match literal.rsplit_once('@') {
         Some((prefix, ext))
             if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) =>
@@ -1208,13 +1223,16 @@ fn parse_gradle_coordinate(literal: &str) -> Option<(String, String, String)> {
         }
         _ => return None,
     };
-    if !is_valid_gradle_id(g, true)
-        || !is_valid_gradle_id(a, false)
-        || !is_valid_gradle_version(v, !g.contains('.'))
-    {
+    if !is_valid_gradle_id(g, true) || !is_valid_gradle_id(a, false) {
         return None;
     }
-    Some((g.to_string(), a.to_string(), v.to_string()))
+    if is_dynamic_gradle_version(v) {
+        Some((g.to_string(), a.to_string(), None))
+    } else if is_valid_gradle_version(v, !g.contains('.')) {
+        Some((g.to_string(), a.to_string(), Some(v.to_string())))
+    } else {
+        None
+    }
 }
 
 fn scan_gradle_string_literals(text: &str) -> Vec<String> {
@@ -1283,7 +1301,7 @@ fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out:
     if rhs.starts_with('"') || rhs.starts_with('\'') {
         let s = rhs.trim_matches(['"', '\'']);
         if let Some((g, a, v)) = parse_gradle_coordinate(s) {
-            push_declared_dep(out, g, a, Some(v));
+            push_declared_dep(out, g, a, v);
         }
         return;
     }
@@ -1329,14 +1347,14 @@ fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out:
     let ver = find_str("version.ref")
         .and_then(|r| versions.get(&r).cloned())
         .or_else(|| find_str("version"))
-        .filter(|v| is_valid_gradle_version(v, false));
+        .filter(|v| !is_dynamic_gradle_version(v) && is_valid_gradle_version(v, false));
     push_declared_dep(out, g, a, ver);
 }
 
 fn extract_gradle_coordinates(text: &str, out: &mut ProjectDeps) {
     for literal in scan_gradle_string_literals(text) {
         if let Some((g, a, v)) = parse_gradle_coordinate(&literal) {
-            push_declared_dep(out, g, a, Some(v));
+            push_declared_dep(out, g, a, v);
         }
     }
 }

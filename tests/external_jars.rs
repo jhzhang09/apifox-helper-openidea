@@ -2276,3 +2276,154 @@ class CatalogOut {
         "string"
     );
 }
+
+#[test]
+fn external_resolver_preserves_dynamic_gradle_versions_and_distinct_module_versions() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "module-a/build.gradle.kts",
+        r#"
+dependencies {
+    implementation("io.swagger.core.v3:swagger-models:latest.release")
+    implementation("acme-dyn:acme-dyn:+")
+    implementation("com.acme:shared-api:1.0.0")
+}
+"#,
+    );
+    h.add_file(
+        "module-b/build.gradle.kts",
+        r#"
+dependencies {
+    implementation("com.acme:shared-api:2.0.0")
+}
+"#,
+    );
+    h.add_file(
+        "src/main/java/app/DemoController.java",
+        r#"
+package app;
+import io.swagger.v3.oas.models.SpecSchema;
+import org.other.dyn.DynDto;
+import com.acme.shared.V1Dto;
+import com.acme.shared.V2Dto;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DemoController {
+    @GetMapping("/dyn")
+    public DynOut get() { return null; }
+}
+class DynOut {
+    private SpecSchema spec;
+    private DynDto dyn;
+    private V1Dto v1;
+    private V2Dto v2;
+}
+"#,
+    );
+
+    let spec_class = build_simple_classfile(
+        "io/swagger/v3/oas/models/SpecSchema",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("title", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/io.swagger.core.v3/swagger-models/2.2.20/hash1/swagger-models-2.2.20.jar",
+        &build_zip(&[(
+            "io/swagger/v3/oas/models/SpecSchema.class",
+            &spec_class,
+            false,
+        )]),
+    );
+
+    let dyn_class = build_simple_classfile(
+        "org/other/dyn/DynDto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("flag", "Z", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/acme-dyn/acme-dyn/3.1.0/hash1/acme-dyn-3.1.0.jar",
+        &build_zip(&[("org/other/dyn/DynDto.class", &dyn_class, false)]),
+    );
+
+    let v1_class = build_simple_classfile(
+        "com/acme/shared/V1Dto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("id", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    let v2_class = build_simple_classfile(
+        "com/acme/shared/V2Dto",
+        "java/lang/Object",
+        &[],
+        0x0021,
+        None,
+        &[("extra", "Ljava/lang/String;", None, None)],
+        &[],
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/com.acme/shared-api/1.0.0/hash1/shared-api-1.0.0.jar",
+        &build_zip(&[("com/acme/shared/V1Dto.class", &v1_class, false)]),
+    );
+    write_external_bytes(
+        &h,
+        "/mock-gradle/com.acme/shared-api/2.0.0/hash2/shared-api-2.0.0.jar",
+        &build_zip(&[
+            ("com/acme/shared/V1Dto.class", &v1_class, false),
+            ("com/acme/shared/V2Dto.class", &v2_class, false),
+        ]),
+    );
+
+    let inv = h.invocation();
+    let proj = inv.project().unwrap();
+    let root = proj.root().unwrap();
+    let mut classes = Vec::new();
+    for path in proj.find_files("**/*.java", 100).unwrap() {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .trim_start_matches('/')
+            .to_string();
+        classes.extend(source::parse(&rel, &proj.read_file(&path).unwrap()));
+    }
+    let res = resolve_external_classes_with_roots(
+        &proj,
+        &root,
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    assert_eq!(res.jar_count, 4);
+    assert_eq!(res.resolved_count, 4);
+    classes.extend(res.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    let schemas = &export.document["components"]["schemas"];
+    assert_eq!(
+        schemas["SpecSchema"]["properties"]["title"]["type"],
+        "string"
+    );
+    assert_eq!(schemas["DynDto"]["properties"]["flag"]["type"], "boolean");
+    assert_eq!(schemas["V1Dto"]["properties"]["id"]["type"], "string");
+    assert_eq!(schemas["V2Dto"]["properties"]["extra"]["type"], "string");
+}
