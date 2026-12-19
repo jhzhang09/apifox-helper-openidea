@@ -1131,8 +1131,14 @@ fn endpoints_provider_resolves_routes_and_tolerates_unclosed_unrelated_files() {
     assert_eq!(eps[0].location.path, "/project/src/ApiController.java");
     assert_eq!(eps[1].location.path, "/project/src/Base.java");
 
-    // Full scan() must still reject the unclosed syntax file.
-    assert!(scan(&h.invocation(), "project").is_err());
+    // Full scan() isolates the unclosed syntax file as a file-scoped warning instead of failing globally.
+    let export = scan(&h.invocation(), "project").expect("full scan should isolate broken files");
+    assert!(!export.endpoints.is_empty());
+    assert!(
+        export.warnings.iter().any(|w| w.contains("src/Draft.java")),
+        "expected syntax warning for Draft.java, got {:?}",
+        export.warnings
+    );
 }
 
 #[test]

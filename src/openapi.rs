@@ -1,6 +1,6 @@
 //! 将源码契约转换为 OpenAPI，上传前保留解析告警，避免静默覆盖不完整模型。
 use crate::{
-    schema::{ClassIndex, Schemas, Type, decorate, typed_value},
+    schema::{ClassIndex, ResolveOutcome, Schemas, Type, decorate, typed_value},
     source::{self, Class, Method, annotation, has},
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,25 @@ impl Scope {
             return &c.path == path && m.start_line <= *line && m.end_line >= *line;
         }
         self.paths.is_empty() || self.paths.iter().any(|p| path_matches(&c.path, p))
+    }
+    pub(crate) fn matches_path(&self, path: &str) -> bool {
+        if let Some((target, _)) = &self.method_line {
+            return path == target;
+        }
+        self.paths.is_empty() || self.paths.iter().any(|p| path_matches(path, p))
+    }
+    pub(crate) fn matches_rule_dir(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return true;
+        }
+        if let Some((target, _)) = &self.method_line {
+            return path_matches(target, dir);
+        }
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|p| path_matches(p, dir) || path_matches(dir, p))
     }
 }
 
@@ -442,11 +461,14 @@ impl RouteConditions {
     }
 }
 fn is_multipart_type(ty: &Type, ctx: &Class, schemas: &mut Schemas) -> bool {
+    if ty.is_type_var {
+        return false;
+    }
     let simple = ty.simple();
     if simple == "MultipartFile" {
         return true;
     }
-    if matches!(simple, "FilePart" | "Part") && schemas.resolve(&ty.name, ctx).is_none() {
+    if matches!(simple, "FilePart" | "Part") && schemas.resolve_type(ty, ctx).is_none() {
         let external = Schemas::external_name(&ty.name, ctx);
         if matches!(
             external.as_str(),
@@ -469,12 +491,13 @@ fn join_path(a: &str, b: &str) -> String {
 fn operation(
     class: &Class,
     declaration: &Class,
-    m: &Method,
+    em: &EffectiveMethod,
     schemas: &mut Schemas,
     path: &str,
     verb: &str,
 ) -> Value {
-    schemas.begin_operation();
+    let m = &em.method;
+    schemas.begin_operation_for(class);
     let title = crate::documentation::operation_title(m);
     let folder = crate::documentation::controller_title(class);
     let tags = crate::documentation::operation_tags(class, m);
@@ -487,7 +510,7 @@ fn operation(
     let mut form = serde_json::Map::new();
     let mut form_required = Vec::new();
     let mut multipart = false;
-    for p in &m.params {
+    for (idx, p) in m.params.iter().enumerate() {
         if let Some(a) = annotation(&p.annotations, "PathVariable")
             && a.value("required").as_deref() == Some("false")
         {
@@ -499,7 +522,11 @@ fn operation(
                 continue;
             }
         }
-        let ty = Type::parse(&p.ty);
+        let ty = em
+            .param_types
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| Type::parse(&p.ty));
         if has(&p.annotations, "RequestAttribute")
             || has(&p.annotations, "Context")
             || annotation(&p.annotations, "Parameter")
@@ -634,7 +661,7 @@ fn operation(
             }
             continue;
         }
-        if ann.is_none() && loc == "query" && schemas.resolve(&ty.name, declaration).is_some() {
+        if ann.is_none() && loc == "query" && schemas.resolve_type(&ty, declaration).is_some() {
             let reference = schema
                 .get("$ref")
                 .or_else(|| schema.pointer("/allOf/0/$ref"))
@@ -703,7 +730,7 @@ fn operation(
     op["parameters"] = json!(params);
     let mut response =
         json!({"description":source::tag(&m.doc,"return").unwrap_or_else(||"成功".into())});
-    let ty = Type::parse(&m.ty);
+    let ty = &em.return_type;
     let is_void = matches!(ty.simple(), "void" | "Void" | "Unit")
         || (matches!(ty.simple(), "ResponseEntity" | "Mono")
             && ty
@@ -711,7 +738,7 @@ fn operation(
                 .first()
                 .is_some_and(|t| matches!(t.simple(), "Void" | "Unit")));
     if !is_void {
-        let schema = schemas.schema(&ty, declaration);
+        let schema = schemas.schema(ty, declaration);
         let mut content = serde_json::Map::new();
         for media in media(&m.annotations, class, "produces", "application/json") {
             content.insert(media, json!({"schema":schema}));
@@ -806,6 +833,7 @@ fn find_constant_in_hierarchy<'a>(
     ctx: &'a Class,
     index: &ClassIndex<'a>,
     seen: &mut BTreeSet<String>,
+    broken: &mut Option<String>,
 ) -> Option<(&'a Class, &'a str)> {
     if !seen.insert(ctx.qualified()) {
         return None;
@@ -820,19 +848,39 @@ fn find_constant_in_hierarchy<'a>(
         } else {
             format!("{}.{parent_name}", ctx.package)
         };
-        if let Some(parent) = index.get_qualified(&candidate)
-            && let Some(found) = find_constant_in_hierarchy(name, parent, index, seen)
-        {
-            return Some(found);
+        match index.resolve_qualified(&candidate, ctx) {
+            ResolveOutcome::Found(parent) => {
+                if let Some(found) = find_constant_in_hierarchy(name, parent, index, seen, broken) {
+                    return Some(found);
+                }
+                if broken.is_some() {
+                    return None;
+                }
+            }
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
         }
         enclosing = parent_name;
     }
     for base in ctx.bases.iter().chain(ctx.interfaces.iter()) {
         let ty = Type::parse(base);
-        if let Some(parent) = index.resolve_quiet(&ty.name, ctx)
-            && let Some(found) = find_constant_in_hierarchy(name, parent, index, seen)
-        {
-            return Some(found);
+        match index.resolve(&ty.name, ctx, false) {
+            ResolveOutcome::Found(parent) => {
+                if let Some(found) = find_constant_in_hierarchy(name, parent, index, seen, broken) {
+                    return Some(found);
+                }
+                if broken.is_some() {
+                    return None;
+                }
+            }
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
         }
     }
     None
@@ -843,16 +891,33 @@ fn find_constant<'a>(
     ctx: &'a Class,
     index: &ClassIndex<'a>,
     ambiguity: &mut Option<String>,
+    broken: &mut Option<String>,
 ) -> Option<(&'a Class, String, &'a str)> {
     if let Some((holder, const_name)) = ident.rsplit_once('.') {
-        let holder_class = index.resolve_quiet(holder, ctx)?;
-        let (owner, val) =
-            find_constant_in_hierarchy(const_name, holder_class, index, &mut BTreeSet::new())?;
+        let holder_class = match index.resolve(holder, ctx, false) {
+            ResolveOutcome::Found(c) => c,
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => return None,
+        };
+        let (owner, val) = find_constant_in_hierarchy(
+            const_name,
+            holder_class,
+            index,
+            &mut BTreeSet::new(),
+            broken,
+        )?;
         return Some((owner, const_name.to_string(), val));
     }
-    if let Some((owner, val)) = find_constant_in_hierarchy(ident, ctx, index, &mut BTreeSet::new())
+    if let Some((owner, val)) =
+        find_constant_in_hierarchy(ident, ctx, index, &mut BTreeSet::new(), broken)
     {
         return Some((owner, ident.to_string(), val));
+    }
+    if broken.is_some() {
+        return None;
     }
     for suffix in [format!(".{ident}"), ".*".to_owned()] {
         let mut candidates = BTreeMap::new();
@@ -864,11 +929,25 @@ fn find_constant<'a>(
             .filter_map(|imp| imp.strip_suffix(&suffix))
         {
             explicit |= suffix != ".*";
-            if let Some(holder) = index.get_qualified(holder_name)
-                && let Some((owner, value)) =
-                    find_constant_in_hierarchy(ident, holder, index, &mut BTreeSet::new())
-            {
-                candidates.insert(owner.qualified(), (owner, ident.to_string(), value));
+            match index.resolve_qualified(holder_name, ctx) {
+                ResolveOutcome::Found(holder) => {
+                    if let Some((owner, value)) = find_constant_in_hierarchy(
+                        ident,
+                        holder,
+                        index,
+                        &mut BTreeSet::new(),
+                        broken,
+                    ) {
+                        candidates.insert(owner.qualified(), (owner, ident.to_string(), value));
+                    } else if broken.is_some() {
+                        return None;
+                    }
+                }
+                ResolveOutcome::Broken { warnings, .. } => {
+                    *broken = warnings.into_iter().next();
+                    return None;
+                }
+                ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
             }
         }
         if candidates.len() > 1 {
@@ -920,6 +999,7 @@ fn resolve_route_expr(
     visited: &mut BTreeSet<(String, String)>,
     depth: usize,
     ambiguity: &mut Option<String>,
+    broken: &mut Option<String>,
 ) -> Option<String> {
     if depth > 16 || expr.is_empty() {
         return None;
@@ -941,12 +1021,13 @@ fn resolve_route_expr(
             && !part.starts_with('.')
             && !part.ends_with('.')
         {
-            let (owner, name, raw_val) = find_constant(part, ctx, index, ambiguity)?;
+            let (owner, name, raw_val) = find_constant(part, ctx, index, ambiguity, broken)?;
             let key = (owner.qualified(), name);
             if !visited.insert(key.clone()) {
                 return None;
             }
-            let resolved = resolve_route_expr(raw_val, owner, index, visited, depth + 1, ambiguity);
+            let resolved =
+                resolve_route_expr(raw_val, owner, index, visited, depth + 1, ambiguity, broken);
             visited.remove(&key);
             out.push_str(&resolved?);
         } else {
@@ -967,13 +1048,25 @@ fn resolve_route_candidate(
     };
     for ctx in contexts {
         let mut ambiguity = None;
-        if let Some(resolved) =
-            resolve_route_expr(expr, ctx, index, &mut BTreeSet::new(), 0, &mut ambiguity)
-        {
+        let mut broken = None;
+        if let Some(resolved) = resolve_route_expr(
+            expr,
+            ctx,
+            index,
+            &mut BTreeSet::new(),
+            0,
+            &mut ambiguity,
+            &mut broken,
+        ) {
             return Ok(resolved);
         }
         if let Some(reason) = ambiguity {
             return Err(format!("{reason}（{controller_path}）"));
+        }
+        if let Some(reason) = broken {
+            return Err(format!(
+                "路由常量 {expr} 依赖未完成源码（{controller_path}）：{reason}"
+            ));
         }
     }
     Err(format!("路由包含未解析的常量 {expr}（{controller_path}）"))
@@ -983,6 +1076,47 @@ struct EffectiveMethod<'a> {
     method: Method,
     is_inherited: bool,
     owner: &'a Class,
+    mapping_owner: &'a Class,
+    return_type: Type,
+    param_types: Vec<Type>,
+}
+
+fn substitute_with_type_vars(
+    ty: &Type,
+    ctx: &Class,
+    index: &ClassIndex,
+    bindings: &BTreeMap<String, Type>,
+    class_params: &BTreeSet<String>,
+    method_params: &BTreeSet<String>,
+) -> Type {
+    let matches_method_param = !ty.name.contains('.')
+        && method_params
+            .iter()
+            .any(|g| crate::schema::same_type_param(g, &ty.name));
+    if !matches_method_param
+        && !index.has_own_member_type(&ty.name, ctx)
+        && let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name)
+    {
+        let mut t = subst.clone();
+        t.array += ty.array;
+        t.nullable |= ty.nullable;
+        return t;
+    }
+    let matches_class_param = !ty.name.contains('.')
+        && class_params
+            .iter()
+            .any(|g| crate::schema::same_type_param(g, &ty.name));
+    Type {
+        is_type_var: ty.is_type_var || matches_method_param || matches_class_param,
+        args: ty
+            .args
+            .iter()
+            .map(|a| {
+                substitute_with_type_vars(a, ctx, index, bindings, class_params, method_params)
+            })
+            .collect(),
+        ..ty.clone()
+    }
 }
 
 fn bound_type(
@@ -991,18 +1125,69 @@ fn bound_type(
     index: &ClassIndex,
     bindings: &BTreeMap<String, Type>,
 ) -> Type {
-    if bindings.contains_key(&ty.name) {
+    let mut ignored = BTreeSet::new();
+    bound_type_with_broken(ty, ctx, index, bindings, &mut ignored, None)
+}
+
+fn bound_type_with_broken(
+    ty: &Type,
+    ctx: &Class,
+    index: &ClassIndex,
+    bindings: &BTreeMap<String, Type>,
+    broken_warnings: &mut BTreeSet<String>,
+    req_mod: Option<&str>,
+) -> Type {
+    if crate::schema::lookup_binding(bindings, &ty.name).is_some() {
         return ty.substitute(bindings);
     }
+    if index.is_type_param(&ty.name, ctx) {
+        return Type {
+            name: ty.name.clone(),
+            is_type_var: true,
+            args: ty
+                .args
+                .iter()
+                .map(|arg| {
+                    bound_type_with_broken(arg, ctx, index, bindings, broken_warnings, req_mod)
+                })
+                .collect(),
+            ..ty.clone()
+        };
+    }
+    use crate::schema::TypeOrigin;
+    let (name, origin) = match index.resolve_with_request_mod(&ty.name, ctx, true, req_mod) {
+        ResolveOutcome::Found(c) => (
+            c.qualified(),
+            TypeOrigin::resolved(
+                c,
+                if ctx.is_external {
+                    req_mod
+                } else {
+                    Some(crate::schema::source_module_path(&ctx.path))
+                },
+            ),
+        ),
+        ResolveOutcome::Broken {
+            warnings,
+            qualified,
+        } => {
+            broken_warnings.extend(warnings);
+            (
+                qualified.unwrap_or_else(|| Schemas::external_name(&ty.name, ctx)),
+                TypeOrigin::Unbound,
+            )
+        }
+        ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {
+            (Schemas::external_name(&ty.name, ctx), TypeOrigin::Unbound)
+        }
+    };
     Type {
-        name: index
-            .resolve_quiet(&ty.name, ctx)
-            .map(|c| c.qualified())
-            .unwrap_or_else(|| Schemas::external_name(&ty.name, ctx)),
+        name,
+        origin,
         args: ty
             .args
             .iter()
-            .map(|arg| bound_type(arg, ctx, index, bindings))
+            .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings, req_mod))
             .collect(),
         ..ty.clone()
     }
@@ -1023,29 +1208,65 @@ fn method_key(
     )
 }
 
-fn collect_ancestors<'a>(
+type AncestorBindings<'a> = Vec<(&'a Class, BTreeMap<String, Type>)>;
+
+fn collect_ancestors_with_broken<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
-) -> Vec<(&'a Class, BTreeMap<String, Type>)> {
+) -> (AncestorBindings<'a>, Vec<String>) {
+    let root_req_mod = (!c.is_external).then(|| source_module_path(&c.path));
     let mut ancestors = Vec::new();
+    let mut broken_warnings = BTreeSet::new();
     let mut seen = BTreeSet::new();
     seen.insert(c.qualified());
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<(&'a Class, BTreeMap<String, Type>)> =
+        std::collections::VecDeque::new();
     queue.push_back((c, BTreeMap::new()));
     while let Some((curr, bindings)) = queue.pop_front() {
         for base in curr.bases.iter().chain(curr.interfaces.iter()) {
-            let ty = bound_type(&Type::parse(base), curr, index, &bindings);
-            if let Some(parent) = index.resolve_quiet(&ty.name, curr)
-                && seen.insert(parent.qualified())
+            let parsed = Type::parse(base);
+            let (parent_name, prebound_args) =
+                if let Some(subst) = crate::schema::lookup_binding(&bindings, &parsed.name) {
+                    (subst.name.as_str(), Some(&subst.args))
+                } else {
+                    (parsed.name.as_str(), None)
+                };
+            match index.resolve_with_request_mod(parent_name, curr, false, root_req_mod.as_deref())
             {
-                let next_bindings: BTreeMap<String, Type> =
-                    parent.generics.iter().cloned().zip(ty.args).collect();
-                ancestors.push((parent, next_bindings.clone()));
-                queue.push_back((parent, next_bindings));
+                ResolveOutcome::Found(parent) => {
+                    if seen.insert(parent.qualified()) {
+                        let bound_args: Vec<Type> = if let Some(args) = prebound_args {
+                            args.clone()
+                        } else {
+                            parsed
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    bound_type_with_broken(
+                                        arg,
+                                        curr,
+                                        index,
+                                        &bindings,
+                                        &mut broken_warnings,
+                                        root_req_mod.as_deref(),
+                                    )
+                                })
+                                .collect()
+                        };
+                        let next_bindings: BTreeMap<String, Type> =
+                            parent.generics.iter().cloned().zip(bound_args).collect();
+                        ancestors.push((parent, next_bindings.clone()));
+                        queue.push_back((parent, next_bindings));
+                    }
+                }
+                ResolveOutcome::Broken { warnings, .. } => {
+                    broken_warnings.extend(warnings);
+                }
+                ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
             }
         }
     }
-    ancestors
+    (ancestors, broken_warnings.into_iter().collect())
 }
 
 fn merge_param(param: &mut source::Field, parent_param: &source::Field) {
@@ -1070,7 +1291,29 @@ fn effective_controller<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
 ) -> (Class, Vec<String>, Vec<&'a Class>, Vec<EffectiveMethod<'a>>) {
-    let ancestors = collect_ancestors(c, index);
+    let (effective_class, base_paths, base_contexts, methods, _, _) =
+        effective_controller_with_broken(c, index);
+    (effective_class, base_paths, base_contexts, methods)
+}
+
+#[allow(clippy::type_complexity)]
+fn effective_controller_with_broken<'a>(
+    c: &'a Class,
+    index: &ClassIndex<'a>,
+) -> (
+    Class,
+    Vec<String>,
+    Vec<&'a Class>,
+    Vec<EffectiveMethod<'a>>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let (ancestors, broken_warnings) = collect_ancestors_with_broken(c, index);
+    let ancestor_paths: Vec<String> = ancestors
+        .iter()
+        .filter(|(parent, _)| !parent.is_external && !parent.path.is_empty())
+        .map(|(parent, _)| parent.path.clone())
+        .collect();
     let mut effective_class = c.clone();
     let has_own_tag = has(&c.annotations, "Tag") || has(&c.annotations, "Api");
     for (parent, _) in &ancestors {
@@ -1090,22 +1333,52 @@ fn effective_controller<'a>(
         } else if let Some((parent, _)) = ancestors.iter().find(|(p, _)| {
             mappings(&p.annotations).is_some() || annotation(&p.annotations, "Path").is_some()
         }) {
-            (path_of(&parent.annotations), vec![c, *parent])
+            (path_of(&parent.annotations), vec![*parent, c])
         } else {
             (vec![String::new()], vec![c])
         };
 
     let mut methods = Vec::new();
     let mut signatures = BTreeSet::new();
+    let own_type_params = index.collect_type_params(c);
+    let empty_bindings = BTreeMap::new();
     for m in &c.methods {
+        let method_type_params: BTreeSet<String> = m.generics.iter().cloned().collect();
         if ancestors.is_empty() {
+            let return_type = substitute_with_type_vars(
+                &Type::parse(&m.ty),
+                c,
+                index,
+                &empty_bindings,
+                &own_type_params,
+                &method_type_params,
+            );
+            let param_types = m
+                .params
+                .iter()
+                .map(|p| {
+                    substitute_with_type_vars(
+                        &Type::parse(&p.ty),
+                        c,
+                        index,
+                        &empty_bindings,
+                        &own_type_params,
+                        &method_type_params,
+                    )
+                })
+                .collect();
             methods.push(EffectiveMethod {
                 method: m.clone(),
                 is_inherited: false,
                 owner: c,
+                mapping_owner: c,
+                return_type,
+                param_types,
             });
             continue;
         }
+        let has_own_mapping =
+            mappings(&m.annotations).is_some() || annotation(&m.annotations, "Path").is_some();
         let mut merged = m.clone();
         let mut owner = c;
         let key = method_key(m, c, index, &BTreeMap::new());
@@ -1126,13 +1399,39 @@ fn effective_controller<'a>(
             }
         }
         signatures.insert(key);
+        let return_type = substitute_with_type_vars(
+            &Type::parse(&merged.ty),
+            c,
+            index,
+            &empty_bindings,
+            &own_type_params,
+            &method_type_params,
+        );
+        let param_types = merged
+            .params
+            .iter()
+            .map(|p| {
+                substitute_with_type_vars(
+                    &Type::parse(&p.ty),
+                    c,
+                    index,
+                    &empty_bindings,
+                    &own_type_params,
+                    &method_type_params,
+                )
+            })
+            .collect();
         methods.push(EffectiveMethod {
             method: merged,
             is_inherited: false,
             owner,
+            mapping_owner: if has_own_mapping { c } else { owner },
+            return_type,
+            param_types,
         });
     }
     for (parent, bindings) in &ancestors {
+        let parent_class_params = index.collect_type_params(parent);
         for pm in &parent.methods {
             if (mappings(&pm.annotations).is_none()
                 && annotation(&pm.annotations, "Path").is_none())
@@ -1140,19 +1439,52 @@ fn effective_controller<'a>(
             {
                 continue;
             }
+            let parent_method_params: BTreeSet<String> = pm.generics.iter().cloned().collect();
+            let return_type = substitute_with_type_vars(
+                &Type::parse(&pm.ty),
+                parent,
+                index,
+                bindings,
+                &parent_class_params,
+                &parent_method_params,
+            );
+            let param_types: Vec<Type> = pm
+                .params
+                .iter()
+                .map(|p| {
+                    substitute_with_type_vars(
+                        &Type::parse(&p.ty),
+                        parent,
+                        index,
+                        bindings,
+                        &parent_class_params,
+                        &parent_method_params,
+                    )
+                })
+                .collect();
             let mut inherited = pm.clone();
-            inherited.ty = Type::parse(&pm.ty).substitute(bindings).signature();
-            for p in &mut inherited.params {
-                p.ty = Type::parse(&p.ty).substitute(bindings).signature();
+            inherited.ty = return_type.signature();
+            for (p, p_ty) in inherited.params.iter_mut().zip(&param_types) {
+                p.ty = p_ty.signature();
             }
             methods.push(EffectiveMethod {
                 method: inherited,
                 is_inherited: true,
                 owner: parent,
+                mapping_owner: parent,
+                return_type,
+                param_types,
             });
         }
     }
-    (effective_class, base_paths, base_contexts, methods)
+    (
+        effective_class,
+        base_paths,
+        base_contexts,
+        methods,
+        ancestor_paths,
+        broken_warnings,
+    )
 }
 
 fn collect_direct_refs<'v>(root: &'v Value, out: &mut Vec<&'v str>) {
@@ -1248,10 +1580,14 @@ pub fn list_endpoints(
             if let Some(p) = annotation(&m.annotations, "Path") {
                 method_paths = route_values(p);
             }
-            let method_contexts: Vec<&Class> = if std::ptr::eq(em.owner, c) {
-                vec![c]
+            let method_contexts: Vec<&Class> = if std::ptr::eq(em.mapping_owner, c) {
+                if std::ptr::eq(em.owner, c) {
+                    vec![c]
+                } else {
+                    vec![c, em.owner]
+                }
             } else {
-                vec![c, em.owner]
+                vec![em.mapping_owner, c]
             };
             let declaration = if em.is_inherited { em.owner } else { c };
             for raw_base in &base_paths {
@@ -1428,7 +1764,18 @@ pub fn generate_with_project(
     title: &str,
     project: &crate::project::ProjectContext,
 ) -> Export {
-    let mut schemas = Schemas::with_project(classes, project);
+    generate_with_diagnostics(classes, scope, title, project, &[], &[])
+}
+
+pub fn generate_with_diagnostics(
+    classes: &[Class],
+    scope: &Scope,
+    title: &str,
+    project: &crate::project::ProjectContext,
+    broken_sources: &[source::BrokenSource],
+    rule_warnings: &[crate::rules::RuleWarning],
+) -> Export {
+    let mut schemas = Schemas::with_diagnostics(classes, project, broken_sources, rule_warnings);
     let mut endpoints: Vec<Endpoint> = Vec::new();
     let mut endpoint_meta: Vec<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     let mut operation_ids = BTreeSet::new();
@@ -1446,8 +1793,27 @@ pub fn generate_with_project(
         {
             continue;
         }
-        let (effective_class, base_paths, base_contexts, effective_methods) =
-            effective_controller(c, &schemas.index);
+        let (
+            effective_class,
+            base_paths,
+            base_contexts,
+            effective_methods,
+            ancestor_paths,
+            controller_broken_warnings,
+        ) = effective_controller_with_broken(c, &schemas.index);
+        let controller_rule_warnings: Vec<String> = rule_warnings
+            .iter()
+            .filter(|rw| {
+                !rw.dir.is_empty()
+                    && (crate::schema::path_in_dir(&c.path, &rw.dir)
+                        || (!rw.message.contains("class.prefix.path")
+                            && ancestor_paths
+                                .iter()
+                                .any(|path| crate::schema::path_in_dir(path, &rw.dir))))
+            })
+            .map(|rw| rw.message.clone())
+            .collect();
+        let mut produced_for_controller = false;
         for em in &effective_methods {
             let m = &em.method;
             if (em.is_inherited && scope.method_line.is_some())
@@ -1466,10 +1832,14 @@ pub fn generate_with_project(
             if let Some(p) = annotation(&m.annotations, "Path") {
                 method_paths = route_values(p);
             }
-            let method_contexts: Vec<&Class> = if std::ptr::eq(em.owner, c) {
-                vec![c]
+            let method_contexts: Vec<&Class> = if std::ptr::eq(em.mapping_owner, c) {
+                if std::ptr::eq(em.owner, c) {
+                    vec![c]
+                } else {
+                    vec![c, em.owner]
+                }
             } else {
-                vec![c, em.owner]
+                vec![em.mapping_owner, c]
             };
             for raw_base in &base_paths {
                 for raw_path in &method_paths {
@@ -1497,11 +1867,18 @@ pub fn generate_with_project(
                         let mut op = operation(
                             &effective_class,
                             declaration,
-                            m,
+                            em,
                             &mut schemas,
                             &cleaned,
                             verb,
                         );
+                        schemas
+                            .op_warnings
+                            .extend(controller_broken_warnings.iter().cloned());
+                        schemas
+                            .op_warnings
+                            .extend(controller_rule_warnings.iter().cloned());
+                        produced_for_controller = true;
                         let cond = route_conditions(&m.annotations, &effective_class);
                         let verb_lower = verb.to_lowercase();
                         let current_is_feign = has(&effective_class.annotations, "FeignClient");
@@ -1820,6 +2197,9 @@ pub fn generate_with_project(
                     }
                 }
             }
+        }
+        if !produced_for_controller && !controller_broken_warnings.is_empty() {
+            unscoped_warnings.extend(controller_broken_warnings);
         }
     }
     // 只在同路径同方法的模块间匹配镜像。等所有条件变体就绪后再判断，避免依赖扫描顺序。

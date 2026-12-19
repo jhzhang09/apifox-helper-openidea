@@ -8,6 +8,8 @@ pub struct ProjectContext {
     pub properties: BTreeMap<String, String>,
     pub conflicts: BTreeSet<String>,
     pub tree_keys: BTreeMap<String, String>,
+    pub broken_tree_warnings: Vec<String>,
+    pub module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 impl Default for ProjectContext {
     fn default() -> Self {
@@ -18,6 +20,8 @@ impl Default for ProjectContext {
                 .into_iter()
                 .map(|s| (s.into(), s.into()))
                 .collect(),
+            broken_tree_warnings: Vec::new(),
+            module_deps: BTreeMap::new(),
         }
     }
 }
@@ -25,6 +29,8 @@ impl Default for ProjectContext {
 pub struct ProjectSettings {
     properties: BTreeMap<String, BTreeSet<String>>,
     tree_keys: BTreeMap<String, BTreeSet<String>>,
+    broken_tree_warnings: BTreeSet<String>,
+    module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 impl ProjectSettings {
     pub fn config(&mut self, path: &str, text: &str) -> Result<(), String> {
@@ -137,6 +143,22 @@ impl ProjectSettings {
             }
         }
     }
+    pub fn broken_java(&mut self, path: &str, text: &str, warning: String) {
+        if !text.contains("cn.hutool.core.lang.tree") || !text.contains("DEFAULT_CONFIG") {
+            return;
+        }
+        let tokens = source::lex_with_mode(text, path.ends_with(".kt"));
+        let t = |i: usize| tokens.get(i).map(|t| t.text.as_str()).unwrap_or("");
+        for i in 0..tokens.len() {
+            if t(i) == "TreeNodeConfig" && t(i + 1) == "." && t(i + 2) == "DEFAULT_CONFIG" {
+                self.broken_tree_warnings.insert(warning);
+                break;
+            }
+        }
+    }
+    pub fn set_module_deps(&mut self, deps: BTreeMap<String, BTreeSet<String>>) {
+        self.module_deps = deps;
+    }
     pub fn finish(self) -> ProjectContext {
         let mut context = ProjectContext::default();
         for (key, values) in self.properties {
@@ -157,6 +179,8 @@ impl ProjectSettings {
                 context.tree_keys.remove(&key);
             }
         }
+        context.broken_tree_warnings = self.broken_tree_warnings.into_iter().collect();
+        context.module_deps = self.module_deps;
         context
     }
 }

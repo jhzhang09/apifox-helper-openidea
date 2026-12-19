@@ -314,6 +314,8 @@ struct ProjectSources {
     classes: Vec<source::Class>,
     settings: crate::project::ProjectSettings,
     warnings: Vec<String>,
+    broken_sources: Vec<source::BrokenSource>,
+    rule_warnings: Vec<crate::rules::RuleWarning>,
     config_notices: Vec<String>,
     rule_prefixes: std::collections::BTreeMap<String, String>,
 }
@@ -322,26 +324,35 @@ fn load_rule_files(
     project: &host::Project,
     root: &str,
     classes: &mut [source::Class],
-) -> Result<(Vec<String>, std::collections::BTreeMap<String, String>), Error> {
-    let mut found = BTreeSet::new();
+) -> Result<
+    (
+        Vec<crate::rules::RuleWarning>,
+        std::collections::BTreeMap<String, String>,
+    ),
+    Error,
+> {
+    // 保留宿主返回的读取路径，相对路径只用于模块归属和诊断。
+    let mut found = std::collections::BTreeMap::new();
     for path in project.find_files("**/.apifox-helper.properties", 200)? {
         let rel = relative(root, &path);
         if !source::ignored_path(&rel) {
-            found.insert(rel);
+            found.insert(rel, path);
         }
     }
     if project.exists(".apifox-helper.properties")? {
-        found.insert(".apifox-helper.properties".into());
+        found
+            .entry(".apifox-helper.properties".into())
+            .or_insert_with(|| ".apifox-helper.properties".into());
     }
-    let mut candidates: Vec<(String, String)> = found
+    let mut candidates: Vec<_> = found
         .into_iter()
-        .filter_map(|rel| {
+        .filter_map(|(rel, path)| {
             let module_path = if rel == ".apifox-helper.properties" {
                 String::new()
             } else {
                 rel.strip_suffix("/.apifox-helper.properties")?.to_owned()
             };
-            Some((rel, module_path))
+            Some((rel, module_path, path))
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -351,8 +362,8 @@ fn load_rule_files(
 
     let mut warnings = Vec::new();
     let mut rule_prefixes = std::collections::BTreeMap::new();
-    for (rel, module_path) in candidates {
-        let text = project.read_file(&rel)?;
+    for (rel, module_path, path) in candidates {
+        let text = project.read_file(&path)?;
         let outcome = if module_path.is_empty() {
             crate::rules::apply_with_prefix(classes, &text)
         } else {
@@ -373,11 +384,15 @@ fn load_rule_files(
             outcome
         };
         for w in outcome.warnings {
-            if module_path.is_empty() {
-                warnings.push(w);
+            let message = if module_path.is_empty() {
+                w
             } else {
-                warnings.push(format!("{rel}：{w}"));
-            }
+                format!("{rel}：{w}")
+            };
+            warnings.push(crate::rules::RuleWarning {
+                dir: module_path.clone(),
+                message,
+            });
         }
         if let Some(prefix) = outcome.class_prefix_path {
             rule_prefixes.insert(module_path, prefix);
@@ -426,6 +441,8 @@ fn load_project_sources(
         .collect();
     let total = production_paths.len();
     let mut classes = Vec::new();
+    let mut syntax_warnings = Vec::new();
+    let mut broken_sources = Vec::new();
     let mut settings = crate::project::ProjectSettings::default();
     let mut bytes = 0;
     set_stage(&mut stage, "解析项目源码");
@@ -446,26 +463,32 @@ fn load_project_sources(
         }
         let rel = relative(root, path);
         match source::parse_checked(&rel, &text) {
-            Ok(parsed) => classes.extend(parsed),
+            Ok(parsed) => {
+                classes.extend(parsed);
+                settings.java(&text);
+            }
             Err(issues) => {
                 if strict_syntax {
-                    return Err(format!(
-                        "{}：{}，请完成源码编辑后重新扫描",
-                        path,
-                        issues.join("；")
-                    )
-                    .into());
+                    let msg = format!(
+                        "源码语法未完成：{}（{}），请完成源码编辑后重新扫描",
+                        issues.join("；"),
+                        rel
+                    );
+                    settings.broken_java(&rel, &text, msg.clone());
+                    broken_sources.push(source::broken_source_summary(&rel, &text, msg.clone()));
+                    syntax_warnings.push(msg);
                 }
             }
         }
-        settings.java(&text);
         if let Some(task) = task
             && (i == 0 || (i + 1) % 16 == 0 || i + 1 == total)
         {
             task.report((i + 1) as u32, Some(total as u32), Some(&rel));
         }
     }
-    let (warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    let (rule_warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    let mut warnings = syntax_warnings;
+    warnings.extend(rule_warnings.iter().map(|rw| rw.message.clone()));
     set_stage(&mut stage, "读取应用配置文件");
     if let Some(task) = task {
         task.report(0, None, Some("正在读取应用配置文件..."));
@@ -493,10 +516,26 @@ fn load_project_sources(
             }
         }
     }
+    // 即使语法完整，跨模块同名类也需要按声明依赖选择。普通项目避免额外读取构建文件。
+    let mut owners = std::collections::HashMap::new();
+    if !broken_sources.is_empty()
+        || classes.iter().any(|class| {
+            let module = crate::schema::source_module_path(&class.path);
+            owners
+                .insert((&class.package, &class.name), module)
+                .is_some_and(|prev| prev != module)
+        })
+    {
+        settings.set_module_deps(crate::external::collect_workspace_module_deps(
+            project, root, task,
+        )?);
+    }
     Ok(ProjectSources {
         classes,
         settings,
         warnings,
+        broken_sources,
+        rule_warnings,
         config_notices,
         rule_prefixes,
     })
@@ -660,7 +699,8 @@ fn load_endpoint_sources(project: &host::Project, root: &str) -> Result<ProjectS
         }
     }
 
-    let (warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    let (rule_warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    let warnings = rule_warnings.iter().map(|rw| rw.message.clone()).collect();
     let mut settings = crate::project::ProjectSettings::default();
     let mut config_notices = Vec::new();
     for glob in [
@@ -686,6 +726,8 @@ fn load_endpoint_sources(project: &host::Project, root: &str) -> Result<ProjectS
         classes,
         settings,
         warnings,
+        broken_sources: Vec::new(),
+        rule_warnings,
         config_notices,
         rule_prefixes,
     })
@@ -712,6 +754,8 @@ fn scan_with_task(
         mut classes,
         settings,
         warnings,
+        broken_sources,
+        rule_warnings,
         config_notices,
         rule_prefixes,
     } = load_project_sources(&project, &root, true, Some(task), Some(stage))?;
@@ -758,8 +802,14 @@ fn scan_with_task(
     }
     *stage = "生成 OpenAPI 文档";
     task.report(0, None, Some("正在生成 OpenAPI 文档..."));
-    let mut export =
-        openapi::generate_with_project(&classes, &scope, &config.title, &settings.finish());
+    let mut export = openapi::generate_with_diagnostics(
+        &classes,
+        &scope,
+        &config.title,
+        &settings.finish(),
+        &broken_sources,
+        &rule_warnings,
+    );
     if ext.resolved_count > 0 {
         let notice = match (ext.jar_count > 0, ext.javap_count > 0) {
             (true, true) => format!(
@@ -831,7 +881,42 @@ fn scan_with_task(
             endpoint.module = name.clone();
         }
     }
-    export.warnings.extend(warnings);
+    let mut seen_warnings: std::collections::HashSet<String> =
+        export.warnings.iter().cloned().collect();
+    if scope_name == "project" {
+        for msg in warnings {
+            if seen_warnings.insert(msg.clone()) {
+                export.warnings.push(msg);
+            }
+        }
+    } else {
+        let mut selected_files: std::collections::BTreeSet<&str> = BTreeSet::new();
+        let mut selected_controller_files: std::collections::BTreeSet<&str> = BTreeSet::new();
+        for ep in &export.endpoints {
+            selected_files.insert(ep.file.as_str());
+            selected_controller_files.insert(ep.file.as_str());
+            if let Some(decl) = ep.declaration_file.as_deref() {
+                selected_files.insert(decl);
+            }
+        }
+        let selected_modules: std::collections::BTreeSet<&str> = export
+            .endpoints
+            .iter()
+            .map(|ep| ep.module_path.as_str())
+            .collect();
+        for msg in warnings {
+            if warning_applies_to_scope_or_selection(
+                &msg,
+                &scope,
+                &selected_files,
+                &selected_controller_files,
+                &selected_modules,
+            ) && seen_warnings.insert(msg.clone())
+            {
+                export.warnings.push(msg);
+            }
+        }
+    }
     export.rule_prefixes = rule_prefixes;
     if export.endpoints.is_empty() {
         return Err(format!(
@@ -2186,33 +2271,143 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
     }
     export.document["paths"] = openapi::merged_paths(&endpoints);
     prune_unreferenced_schemas(&mut export.document, &endpoints);
+    let mut selected_files: BTreeSet<&str> = BTreeSet::new();
+    let mut selected_controller_files: BTreeSet<&str> = BTreeSet::new();
+    for ep in &endpoints {
+        selected_files.insert(ep.file.as_str());
+        selected_controller_files.insert(ep.file.as_str());
+        if let Some(decl) = ep.declaration_file.as_deref() {
+            selected_files.insert(decl);
+        }
+    }
+    let selected_modules: BTreeSet<&str> =
+        endpoints.iter().map(|ep| ep.module_path.as_str()).collect();
+    let scoped_warnings: BTreeSet<_> = export
+        .endpoints
+        .iter()
+        .flat_map(|ep| &ep.warnings)
+        .collect();
+    let mut filtered_warnings: BTreeSet<_> = export
+        .warnings
+        .into_iter()
+        .filter(|msg| {
+            !scoped_warnings.contains(msg)
+                && warning_applies_to_selection(
+                    msg,
+                    &selected_files,
+                    &selected_controller_files,
+                    &selected_modules,
+                )
+        })
+        .collect();
+    for ep in &endpoints {
+        filtered_warnings.extend(ep.warnings.iter().cloned());
+    }
+    export.warnings = filtered_warnings.into_iter().collect();
     if endpoints.len() < total {
-        let scoped_warnings: BTreeSet<_> = export
-            .endpoints
-            .iter()
-            .flat_map(|ep| &ep.warnings)
-            .collect();
         let scoped_notices: BTreeSet<_> =
             export.endpoints.iter().flat_map(|ep| &ep.notices).collect();
-        let mut filtered_warnings: BTreeSet<_> = export
-            .warnings
-            .into_iter()
-            .filter(|msg| !scoped_warnings.contains(msg))
-            .collect();
         let mut filtered_notices: BTreeSet<_> = export
             .notices
             .into_iter()
             .filter(|msg| !scoped_notices.contains(msg))
             .collect();
         for ep in &endpoints {
-            filtered_warnings.extend(ep.warnings.iter().cloned());
             filtered_notices.extend(ep.notices.iter().cloned());
         }
-        export.warnings = filtered_warnings.into_iter().collect();
         export.notices = filtered_notices.into_iter().collect();
     }
     export.endpoints = endpoints;
     Ok(export)
+}
+
+fn warning_file(msg: &str) -> Option<&str> {
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        let mut rest = msg;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            let candidate = &after[..end];
+            if [".java", ".kt", ".yml", ".yaml", ".properties"]
+                .iter()
+                .any(|ext| candidate.ends_with(ext))
+            {
+                return Some(candidate);
+            }
+            rest = &after[end + close.len_utf8()..];
+        }
+    }
+    None
+}
+
+fn warning_rule_module(msg: &str) -> Option<&str> {
+    let prefix = msg.split_once('：')?.0;
+    prefix.strip_suffix("/.apifox-helper.properties")
+}
+
+fn rule_dir_applies_to_selection(
+    dir: &str,
+    selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
+    selected_modules: &std::collections::BTreeSet<&str>,
+    is_prefix_rule: bool,
+) -> bool {
+    let files = if is_prefix_rule {
+        selected_controller_files
+    } else {
+        selected_files
+    };
+    files
+        .iter()
+        .any(|file| crate::schema::path_in_dir(file, dir))
+        || selected_modules
+            .iter()
+            .any(|module| crate::schema::path_in_dir(module, dir))
+}
+
+fn warning_applies_to_selection(
+    msg: &str,
+    selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
+    selected_modules: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if let Some(file) = warning_file(msg) {
+        return selected_files.contains(file);
+    }
+    if let Some(dir) = warning_rule_module(msg) {
+        return rule_dir_applies_to_selection(
+            dir,
+            selected_files,
+            selected_controller_files,
+            selected_modules,
+            msg.contains("class.prefix.path"),
+        );
+    }
+    true
+}
+
+fn warning_applies_to_scope_or_selection(
+    msg: &str,
+    scope: &Scope,
+    selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
+    selected_modules: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if let Some(file) = warning_file(msg) {
+        return selected_files.contains(file) || scope.matches_path(file);
+    }
+    if let Some(dir) = warning_rule_module(msg) {
+        return rule_dir_applies_to_selection(
+            dir,
+            selected_files,
+            selected_controller_files,
+            selected_modules,
+            msg.contains("class.prefix.path"),
+        ) || scope.matches_rule_dir(dir);
+    }
+    true
 }
 register_plugin!(ApifoxHelper, views, endpoints, providers);
 
@@ -2463,5 +2658,3495 @@ mod tests {
             prepare_upload_confirmation(&h.invocation(), &single_export).unwrap();
         assert!(single_body.contains("目标模块映射："), "{single_body}");
         assert!(!single_body.contains("分 1 批"), "{single_body}");
+    }
+
+    #[test]
+    fn syntax_error_in_unrelated_file_does_not_break_clean_endpoints_or_partial_upload() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/GoodController.java",
+            "package demo;\n@RestController\npublic class GoodController {\n    @GetMapping(\"/ok\") public String ok() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/OtherGoodController.java",
+            "package demo;\n@RestController\npublic class OtherGoodController {\n    @GetMapping(\"/other\") public String other() { return \"other\"; }\n}\n",
+        );
+        h.add_file(
+            "src/BrokenWip.java",
+            "package demo;\npublic class BrokenWip {",
+        );
+        h.add_file(
+            "src/BrokenRouteController.java",
+            "package demo;\n@RestController\npublic class BrokenRouteController {\n    @GetMapping(UNKNOWN_CONST) public String bad() { return \"\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Full project scan still succeeds and surfaces file-scoped diagnostics.
+        let export =
+            scan(&h.invocation(), "project").expect("project scan should isolate broken files");
+        assert_eq!(export.endpoints.len(), 2);
+        assert!(
+            export
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/BrokenWip.java")),
+            "expected syntax warning for BrokenWip.java, got {:?}",
+            export.warnings
+        );
+        assert!(
+            export
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/BrokenRouteController.java")),
+            "expected route warning for BrokenRouteController.java, got {:?}",
+            export.warnings
+        );
+
+        // Selecting only a clean endpoint in the sidebar drops unrelated file warnings and allows upload.
+        let good_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/GoodController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[good_id]).unwrap();
+        assert!(
+            filtered.warnings.is_empty(),
+            "unrelated warnings should be filtered out: {:?}",
+            filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("clean endpoint upload should not be blocked by unrelated files");
+
+        // Selection scan on the clean file also succeeds cleanly.
+        h.select_paths(&["src/GoodController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection upload on clean file should succeed");
+    }
+
+    #[test]
+    fn filter_export_all_selected_preserves_duplicate_route_and_model_blocking_warnings() {
+        // Case A: duplicate route warning points to BController.java while retained endpoint is in AController.java.
+        let h_dup = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h_dup.add_file(
+            "src/AController.java",
+            "package demo;\n@RestController\npublic class AController {\n    @GetMapping(\"/users\") public String listA() { return \"a\"; }\n}\n",
+        );
+        h_dup.add_file(
+            "src/BController.java",
+            "package demo;\n@RestController\npublic class BController {\n    @GetMapping(\"/users\") public String listB() { return \"b\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h_dup.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let all_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        let filtered = filter_export(export, &all_ids).unwrap();
+        assert!(
+            filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("重复路由") && w.contains("src/BController.java")),
+            "all-selected filter_export should keep duplicate route warning: {:?}",
+            filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h_dup.invocation(), &filtered).is_err());
+
+        // Case B: single endpoint returning UserDto with ambiguous field type Status.
+        let h_amb = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h_amb.add_file(
+            "src/a/Status.java",
+            "package a;\npublic class Status { public int code; }\n",
+        );
+        h_amb.add_file(
+            "src/b/Status.java",
+            "package b;\npublic class Status { public String name; }\n",
+        );
+        h_amb.add_file(
+            "src/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public Status status; }\n",
+        );
+        h_amb.add_file(
+            "src/UserController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\npublic class UserController {\n    @GetMapping(\"/user\") public UserDto user() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h_amb.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let all_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        let filtered = filter_export(export, &all_ids).unwrap();
+        assert!(
+            filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("存在歧义") && w.contains("src/dto/UserDto.java")),
+            "all-selected filter_export should keep model ambiguity warning: {:?}",
+            filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h_amb.invocation(), &filtered).is_err());
+    }
+
+    #[test]
+    fn broken_syntax_in_reachable_model_or_base_controller_blocks_dependent_endpoint_only() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/model/BaseDto.java",
+            "package model;\npublic class BaseDto { public Long id;",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto extends BaseDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/web/UserController.java",
+            "package web;\nimport model.UserDto;\n@RestController\npublic class UserController {\n    @GetMapping(\"/users\") public UserDto user() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/BaseController.java",
+            "package web;\n@RequestMapping(\"/v2\")\npublic class BaseController {",
+        );
+        h.add_file(
+            "src/web/ChildController.java",
+            "package web;\n@RestController\npublic class ChildController extends BaseController {\n    @GetMapping(\"/child\") public String child() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/web/CleanController.java",
+            "package web;\n@RestController\npublic class CleanController {\n    @GetMapping(\"/clean\") public String clean() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let user_filtered =
+            filter_export(export.clone(), &[id_for("src/web/UserController.java")]).unwrap();
+        assert!(
+            user_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "expected BaseDto.java syntax warning, got {:?}",
+            user_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_filtered).is_err());
+
+        let child_filtered =
+            filter_export(export.clone(), &[id_for("src/web/ChildController.java")]).unwrap();
+        assert!(
+            child_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "expected BaseController.java syntax warning, got {:?}",
+            child_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_filtered).is_err());
+
+        let clean_id = id_for("src/web/CleanController.java");
+        let clean_filtered = filter_export(export, &[clean_id]).unwrap();
+        assert!(
+            clean_filtered.warnings.is_empty(),
+            "{:?}",
+            clean_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &clean_filtered)
+            .expect("clean endpoint should not be blocked by BaseDto/BaseController");
+
+        h.select_paths(&["src/web/UserController.java"]);
+        let user_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            user_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "selection scan should retain BaseDto.java syntax warning: {:?}",
+            user_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_sel).is_err());
+
+        h.select_paths(&["src/web/ChildController.java"]);
+        let child_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            child_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "selection scan should retain BaseController.java syntax warning: {:?}",
+            child_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_sel).is_err());
+
+        h.select_paths(&["src/web/CleanController.java"]);
+        let clean_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(clean_sel.warnings.is_empty(), "{:?}", clean_sel.warnings);
+        prepare_upload_confirmation(&h.invocation(), &clean_sel)
+            .expect("clean selection scan should succeed");
+    }
+
+    #[test]
+    fn inherited_ancestor_and_dto_module_rule_warnings_are_retained_for_dependent_endpoints() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "parent/.apifox-helper.properties",
+            "class.prefix.path=groovy:it\n",
+        );
+        h.add_file(
+            "parent/child/src/main/java/demo/ChildController.java",
+            "package demo;\n@RestController\npublic class ChildController {\n    @GetMapping(\"/child\") public String child() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "common-dto/.apifox-helper.properties",
+            "field.ignore=badExpr\n",
+        );
+        h.add_file(
+            "common-dto/src/main/java/dto/SharedDto.java",
+            "package dto;\npublic class SharedDto { public String id; }\n",
+        );
+        h.add_file(
+            "svc-a/src/main/java/demo/SvcAController.java",
+            "package demo;\nimport dto.SharedDto;\n@RestController\npublic class SvcAController {\n    @GetMapping(\"/svc-a\") public SharedDto svc() { return null; }\n}\n",
+        );
+        h.add_file(
+            "other/src/main/java/demo/OtherController.java",
+            "package demo;\n@RestController\npublic class OtherController {\n    @GetMapping(\"/other\") public String other() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let child_filtered = filter_export(
+            export.clone(),
+            &[id_for(
+                "parent/child/src/main/java/demo/ChildController.java",
+            )],
+        )
+        .unwrap();
+        assert!(
+            child_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("parent/.apifox-helper.properties")),
+            "expected parent rule warning, got {:?}",
+            child_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_filtered).is_err());
+
+        let svc_filtered = filter_export(
+            export.clone(),
+            &[id_for("svc-a/src/main/java/demo/SvcAController.java")],
+        )
+        .unwrap();
+        assert!(
+            svc_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("common-dto/.apifox-helper.properties")),
+            "expected common-dto rule warning, got {:?}",
+            svc_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &svc_filtered).is_err());
+
+        let other_id = id_for("other/src/main/java/demo/OtherController.java");
+        let other_filtered = filter_export(export, &[other_id]).unwrap();
+        assert!(
+            other_filtered.warnings.is_empty(),
+            "{:?}",
+            other_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &other_filtered)
+            .expect("unrelated module should not be blocked by parent or common-dto rule warnings");
+
+        h.select_paths(&["parent/child/src/main/java/demo/ChildController.java"]);
+        let child_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            child_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("parent/.apifox-helper.properties")),
+            "selection scan should retain parent rule warning: {:?}",
+            child_sel.warnings
+        );
+    }
+
+    #[test]
+    fn selection_and_method_scopes_preserve_in_scope_syntax_warnings_without_blaming_unrelated_files()
+     {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/a_unrelated/ABroken.java",
+            "package a_unrelated;\npublic class ABroken {",
+        );
+        let good_src = "package orders;\n@RestController\npublic class GoodOrderController {\n    @GetMapping(\"/orders\") public String list() { return \"ok\"; }\n    private String helper() { return \"\"; }\n}\n";
+        let broken_src = "package orders;\n@RestController\npublic class BrokenOrderController {\n    @GetMapping(\"/broken\") public String broken() {";
+        h.add_file("src/orders/GoodOrderController.java", good_src);
+        h.add_file("src/orders/BrokenOrderController.java", broken_src);
+
+        h.select_paths(&["src/orders"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(
+            selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/orders/BrokenOrderController.java")),
+            "directory selection should keep in-directory broken file warning: {:?}",
+            selected.warnings
+        );
+        assert!(
+            selected
+                .warnings
+                .iter()
+                .all(|w| !w.contains("src/a_unrelated/ABroken.java")),
+            "directory selection should drop unrelated broken file warning: {:?}",
+            selected.warnings
+        );
+
+        h.open_editor(
+            "src/orders/GoodOrderController.java",
+            "java",
+            good_src,
+            &[(4, 4, 4, 4)],
+        );
+        let helper_err = scan(&h.invocation(), "method").unwrap_err().to_string();
+        assert!(
+            !helper_err.contains("ABroken.java"),
+            "empty method scan should not blame unrelated broken file: {helper_err}"
+        );
+
+        h.open_editor(
+            "src/orders/BrokenOrderController.java",
+            "java",
+            broken_src,
+            &[(3, 4, 3, 4)],
+        );
+        let broken_err = scan(&h.invocation(), "method").unwrap_err().to_string();
+        assert!(
+            broken_err.contains("src/orders/BrokenOrderController.java"),
+            "method scan inside broken file should surface that file's syntax error: {broken_err}"
+        );
+        assert!(
+            !broken_err.contains("ABroken.java"),
+            "method scan inside broken file should not blame ABroken.java: {broken_err}"
+        );
+    }
+
+    #[test]
+    fn broken_same_package_or_wildcard_source_is_not_shadowed_by_other_package_fallback() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/model/BaseDto.java",
+            "package model;\npublic class BaseDto { public Long id;",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto extends BaseDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/other/BaseDto.java",
+            "package other;\npublic class BaseDto { public String wrongField; }\n",
+        );
+        h.add_file(
+            "src/web/UserController.java",
+            "package web;\nimport model.UserDto;\n@RestController\npublic class UserController {\n    @GetMapping(\"/user\") public UserDto user() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/OtherController.java",
+            "package web;\nimport other.BaseDto;\n@RestController\npublic class OtherController {\n    @GetMapping(\"/other\") public BaseDto other() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/BaseController.java",
+            "package web;\npublic class BaseController {",
+        );
+        h.add_file(
+            "src/web/ChildController.java",
+            "package web;\n@RestController\npublic class ChildController extends BaseController {\n    @GetMapping(\"/child\") public String child() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/other/BaseController.java",
+            "package other;\n@RequestMapping(\"/wrong\")\npublic class BaseController {}\n",
+        );
+        h.add_file(
+            "src/pkg1/ItemDto.java",
+            "package pkg1;\npublic class ItemDto { public String ok;",
+        );
+        h.add_file(
+            "src/pkg2/ItemDto.java",
+            "package pkg2;\npublic class ItemDto { public String wrongItem; }\n",
+        );
+        h.add_file(
+            "src/web/WildcardController.java",
+            "package web;\nimport pkg1.*;\n@RestController\npublic class WildcardController {\n    @GetMapping(\"/item\") public ItemDto item() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let user_filtered =
+            filter_export(export.clone(), &[id_for("src/web/UserController.java")]).unwrap();
+        assert!(
+            user_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "same-package broken BaseDto should not be shadowed by other.BaseDto: {:?}",
+            user_filtered.warnings
+        );
+        let user_props = &user_filtered.document["components"]["schemas"]["UserDto"]["properties"];
+        assert!(user_props.get("wrongField").is_none(), "{user_props}");
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_filtered).is_err());
+
+        let other_filtered =
+            filter_export(export.clone(), &[id_for("src/web/OtherController.java")]).unwrap();
+        assert!(
+            other_filtered.warnings.is_empty(),
+            "{:?}",
+            other_filtered.warnings
+        );
+        assert!(
+            other_filtered.document["components"]["schemas"]["BaseDto"]["properties"]
+                .get("wrongField")
+                .is_some()
+        );
+        prepare_upload_confirmation(&h.invocation(), &other_filtered)
+            .expect("explicit import of other.BaseDto should stay clean");
+
+        let child_filtered =
+            filter_export(export.clone(), &[id_for("src/web/ChildController.java")]).unwrap();
+        assert_eq!(child_filtered.endpoints[0].path, "/child");
+        assert!(
+            child_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "same-package broken BaseController should not be shadowed by other.BaseController: {:?}",
+            child_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_filtered).is_err());
+
+        let wildcard_id = id_for("src/web/WildcardController.java");
+        let wildcard_filtered = filter_export(export, &[wildcard_id]).unwrap();
+        assert!(
+            wildcard_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/pkg1/ItemDto.java")),
+            "wildcard broken ItemDto should not be shadowed by pkg2.ItemDto: {:?}",
+            wildcard_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wildcard_filtered).is_err());
+
+        h.select_paths(&["src/web/UserController.java"]);
+        let user_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            user_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "{:?}",
+            user_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_sel).is_err());
+
+        h.select_paths(&["src/web/ChildController.java"]);
+        let child_sel = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(child_sel.endpoints[0].path, "/child");
+        assert!(
+            child_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "{:?}",
+            child_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_sel).is_err());
+    }
+
+    #[test]
+    fn broken_kotlin_unicode_and_constructor_lambda_nested_types_block_importing_controllers() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Models.kt",
+            "package dto\ndata class 用户(val id: Long",
+        );
+        h.add_file(
+            "src/dto/Outer.kt",
+            "package dto\nclass Outer(val f: () -> Unit = {}) {\n    class Nested(val x: Int\n",
+        );
+        h.add_file(
+            "src/dto/Bodyless.kt",
+            "package dto\ndata class Empty(val id: Int)\nfun helper() {\n    val f = 1\n}\nclass Real {\n    class Inner(val x: Int\n",
+        );
+        h.add_file(
+            "src/web/UnicodeController.java",
+            "package web;\nimport dto.用户;\n@RestController\npublic class UnicodeController {\n    @GetMapping(\"/u\") public 用户 u() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/NestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class NestedController {\n    @GetMapping(\"/n\") public Nested n() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/InnerController.java",
+            "package web;\nimport dto.Real.Inner;\n@RestController\npublic class InnerController {\n    @GetMapping(\"/i\") public Inner i() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            ("src/web/UnicodeController.java", "src/dto/Models.kt"),
+            ("src/web/NestedController.java", "src/dto/Outer.kt"),
+            ("src/web/InnerController.java", "src/dto/Bodyless.kt"),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should keep {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should keep {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn broken_ancestor_generic_argument_propagates_warning_and_blocks_wrong_package_binding() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/common/BaseController.java",
+            "package common;\npublic class BaseController<T> {\n    @GetMapping(\"/item\") public T item() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/UserDto.java",
+            "package common;\npublic class UserDto { public String wrongCommonField; }\n",
+        );
+        h.add_file(
+            "src/api/UserDto.java",
+            "package api;\npublic class UserDto { public Long id;",
+        );
+        h.add_file(
+            "src/api/UserController.java",
+            "package api;\nimport common.BaseController;\n@RestController\npublic class UserController extends BaseController<UserDto> {}\n",
+        );
+        h.add_file(
+            "src/common/BaseDto.java",
+            "package common;\npublic class BaseDto<T> { public T data; }\n",
+        );
+        h.add_file(
+            "src/common/ItemDto.java",
+            "package common;\npublic class ItemDto { public String wrongCommonItem; }\n",
+        );
+        h.add_file(
+            "src/api/ItemDto.java",
+            "package api;\npublic class ItemDto { public String ok;",
+        );
+        h.add_file(
+            "src/api/WrapDto.java",
+            "package api;\nimport common.BaseDto;\npublic class WrapDto extends BaseDto<ItemDto> {}\n",
+        );
+        h.add_file(
+            "src/api/WrapController.java",
+            "package api;\n@RestController\npublic class WrapController {\n    @GetMapping(\"/wrap\") public WrapDto wrap() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/CleanController.java",
+            "package common;\n@RestController\npublic class CleanController {\n    @GetMapping(\"/clean\") public UserDto clean() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let user_id = id_for("src/api/UserController.java");
+        let user_filtered = filter_export(export.clone(), &[user_id]).unwrap();
+        assert!(
+            user_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/UserDto.java")),
+            "broken generic arg on BaseController<UserDto> should propagate warning: {:?}",
+            user_filtered.warnings
+        );
+        assert!(
+            user_filtered.document["components"]["schemas"]
+                .get("UserDto")
+                .is_none(),
+            "should not bind api.UserDto to common.UserDto: {:?}",
+            user_filtered.document["components"]["schemas"]
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_filtered).is_err());
+
+        let wrap_id = id_for("src/api/WrapController.java");
+        let wrap_filtered = filter_export(export.clone(), &[wrap_id]).unwrap();
+        assert!(
+            wrap_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/ItemDto.java")),
+            "broken generic arg on BaseDto<ItemDto> should propagate warning: {:?}",
+            wrap_filtered.warnings
+        );
+        assert!(
+            wrap_filtered.document["components"]["schemas"]
+                .get("ItemDto")
+                .is_none(),
+            "should not bind api.ItemDto to common.ItemDto: {:?}",
+            wrap_filtered.document["components"]["schemas"]
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wrap_filtered).is_err());
+
+        let clean_id = id_for("src/common/CleanController.java");
+        let clean_filtered = filter_export(export, &[clean_id]).unwrap();
+        assert!(
+            clean_filtered.warnings.is_empty(),
+            "{:?}",
+            clean_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &clean_filtered)
+            .expect("common.CleanController should stay clean");
+
+        h.select_paths(&["src/api/UserController.java"]);
+        let user_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            user_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/UserDto.java")),
+            "{:?}",
+            user_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_sel).is_err());
+
+        h.select_paths(&["src/api/WrapController.java"]);
+        let wrap_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            wrap_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/ItemDto.java")),
+            "{:?}",
+            wrap_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wrap_sel).is_err());
+    }
+
+    #[test]
+    fn broken_kotlin_recovers_types_after_unmatched_parens_and_unclosed_outer_class() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Models.kt",
+            "package dto\nfun helper(x: Int\ndata class UserDto(val id: Long)\nclass Outer(val f: () -> Unit = {}) {\n    class Nested(val x: Int)\n}\n",
+        );
+        h.add_file(
+            "src/dto/UnclosedFirst.kt",
+            "package dto\nclass First {\n    fun broken() {\n        val a = 1\n}\nclass Second {\n    class Inner(val y: Int)\n}\n",
+        );
+        h.add_file(
+            "src/dto/OuterSemi.kt",
+            "package dto\nclass SemiOuter(val f: () -> Unit = { println(\"x\"); }) {\n    class SemiNested(val x: Int\n",
+        );
+        h.add_file(
+            "src/web/UserDtoController.java",
+            "package web;\nimport dto.UserDto;\n@RestController\npublic class UserDtoController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/OuterNestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class OuterNestedController {\n    @GetMapping(\"/n\") public Nested n() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/SecondInnerController.java",
+            "package web;\nimport dto.Second.Inner;\n@RestController\npublic class SecondInnerController {\n    @GetMapping(\"/i\") public Inner i() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/SemiNestedController.java",
+            "package web;\nimport dto.SemiOuter.SemiNested;\n@RestController\npublic class SemiNestedController {\n    @GetMapping(\"/s\") public SemiNested s() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            ("src/web/UserDtoController.java", "src/dto/Models.kt"),
+            ("src/web/OuterNestedController.java", "src/dto/Models.kt"),
+            (
+                "src/web/SecondInnerController.java",
+                "src/dto/UnclosedFirst.kt",
+            ),
+            ("src/web/SemiNestedController.java", "src/dto/OuterSemi.kt"),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should keep {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should keep {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn broken_static_route_constant_is_not_resolved_from_external_or_fallback_holder() {
+        let mut stale_external = source::parse(
+            "external/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/stale\";\n}\n",
+        )
+        .pop()
+        .unwrap();
+        stale_external.is_external = true;
+
+        let fallback = source::parse(
+            "src/fallback/Defaults.java",
+            "package fallback;\npublic class Defaults {\n    public static final String BASE = \"/fallback\";\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctrl_explicit = source::parse(
+            "src/web/ExplicitRouteController.java",
+            "package web;\nimport static routing.Routes.BASE;\n@RestController\npublic class ExplicitRouteController {\n    @GetMapping(BASE) public String ok() { return \"ok\"; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctrl_wildcard = source::parse(
+            "src/web/WildcardRouteController.java",
+            "package web;\nimport static routing.Routes.*;\nimport static fallback.Defaults.*;\n@RestController\npublic class WildcardRouteController {\n    @GetMapping(BASE) public String ok() { return \"ok\"; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let broken = source::broken_source_summary(
+            "src/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/new\";",
+            "源码语法未完成：第 2 行 { 未闭合（src/routing/Routes.java），请完成源码编辑后重新扫描"
+                .into(),
+        );
+
+        let export = openapi::generate_with_diagnostics(
+            &[stale_external, fallback, ctrl_explicit, ctrl_wildcard],
+            &Scope::default(),
+            "API",
+            &crate::project::ProjectContext::default(),
+            &[broken],
+            &[],
+        );
+
+        assert!(
+            export.endpoints.is_empty(),
+            "broken static route holder should not export stale or fallback endpoints: {:?}",
+            export
+                .endpoints
+                .iter()
+                .map(|ep| &ep.path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            export.warnings.iter().any(|w| {
+                w.contains("src/web/ExplicitRouteController.java")
+                    && w.contains("src/routing/Routes.java")
+            }),
+            "expected broken route warning for ExplicitRouteController: {:?}",
+            export.warnings
+        );
+        assert!(
+            export.warnings.iter().any(|w| {
+                w.contains("src/web/WildcardRouteController.java")
+                    && w.contains("src/routing/Routes.java")
+            }),
+            "expected broken route warning for WildcardRouteController: {:?}",
+            export.warnings
+        );
+    }
+
+    #[test]
+    fn ancestor_generic_bindings_are_not_double_substituted() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/A.java", "public class A { public String dtoField; }\n");
+        h.add_file(
+            "src/Parent.java",
+            "public class Parent<T> {\n    @GetMapping(\"/a\") public T getA() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/Mid.java",
+            "public class Mid<A, B> extends Parent<B> {}\n",
+        );
+        h.add_file(
+            "src/Ctrl.java",
+            "@RestController\npublic class Ctrl extends Mid<String, A> {}\n",
+        );
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        assert_eq!(export.endpoints.len(), 1);
+        let schema_ref = export.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str();
+        assert_eq!(schema_ref, Some("#/components/schemas/A"));
+        assert!(
+            export.document["components"]["schemas"]["A"]["properties"]
+                .get("dtoField")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn broken_kotlin_backtick_type_blocks_importing_controller() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/BacktickModels.kt",
+            "package dto\ndata class `User-Dto`(val id: Long",
+        );
+        h.add_file(
+            "src/web/BacktickController.kt",
+            "package web\nimport dto.`User-Dto`\n@RestController\nclass BacktickController {\n    @GetMapping(\"/bt\") fun bt(): `User-Dto`? = null\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let bt_id = export.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[bt_id]).unwrap();
+        assert!(
+            filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/dto/BacktickModels.kt")),
+            "filter_export should retain backtick model warning: {:?}",
+            filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+        h.select_paths(&["src/web/BacktickController.kt"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/dto/BacktickModels.kt")),
+            "selection scan should retain backtick model warning: {:?}",
+            selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+    }
+
+    #[test]
+    fn broken_kotlin_constructor_local_class_and_unclosed_header_recovery() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/LocalInCtor.kt",
+            "package dto\nclass LocalOuter(val f: () -> Unit = { class Local {} }) {\n    class LocalNested(val x: Int\n",
+        );
+        h.add_file(
+            "src/dto/BrokenHeaderRecovery.kt",
+            "package dto\ndata class BrokenHeader(val x: Int\nclass RealOuter {\n    fun oops() { val a = 1) }\n    class RealNested(val y: Int)\n}\n",
+        );
+        h.add_file(
+            "src/web/LocalNestedController.java",
+            "package web;\nimport dto.LocalOuter.LocalNested;\n@RestController\npublic class LocalNestedController {\n    @GetMapping(\"/ln\") public LocalNested ln() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/RealNestedController.java",
+            "package web;\nimport dto.RealOuter.RealNested;\n@RestController\npublic class RealNestedController {\n    @GetMapping(\"/rn\") public RealNested rn() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            (
+                "src/web/LocalNestedController.java",
+                "src/dto/LocalInCtor.kt",
+            ),
+            (
+                "src/web/RealNestedController.java",
+                "src/dto/BrokenHeaderRecovery.kt",
+            ),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should retain {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should retain {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn broken_enclosing_type_with_unterminated_string_blocks_nested_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Outer.java",
+            "package dto;\npublic class Outer {\n    String broken = \"unterminated\n    public static class Nested { public int id; }\n}\n",
+        );
+        h.add_file(
+            "src/dto/KtOuter.kt",
+            "package dto\nclass KtOuter {\n    val broken = \"unterminated\n    class Nested(val id: Int)\n}\n",
+        );
+        h.add_file(
+            "src/web/ExplicitNestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class ExplicitNestedController {\n    @GetMapping(\"/en\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/WildcardNestedController.java",
+            "package web;\nimport dto.Outer.*;\n@RestController\npublic class WildcardNestedController {\n    @GetMapping(\"/wn\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/KtNestedController.java",
+            "package web;\nimport dto.KtOuter.Nested;\n@RestController\npublic class KtNestedController {\n    @GetMapping(\"/kn\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/CleanController.java",
+            "package web;\n@RestController\npublic class CleanController {\n    @GetMapping(\"/clean\") public String clean() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            (
+                "src/web/ExplicitNestedController.java",
+                "src/dto/Outer.java",
+            ),
+            (
+                "src/web/WildcardNestedController.java",
+                "src/dto/Outer.java",
+            ),
+            ("src/web/KtNestedController.java", "src/dto/KtOuter.kt"),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should retain {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should retain {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+
+        let clean_id = id_for("src/web/CleanController.java");
+        let clean_filtered = filter_export(export, &[clean_id]).unwrap();
+        assert!(
+            clean_filtered.warnings.is_empty(),
+            "{:?}",
+            clean_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &clean_filtered)
+            .expect("clean controller should not be blocked by Outer/KtOuter");
+    }
+
+    #[test]
+    fn implicit_platform_types_are_not_blocked_by_unrelated_broken_kotlin_utility_or_other_pkg_class()
+     {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/unrelated/String.kt",
+            "package unrelated\nfun String.trimSafe(x: Int",
+        );
+        h.add_file(
+            "src/api/String.kt",
+            "package api\nfun String.localHelper(x: Int",
+        );
+        h.add_file(
+            "src/unrelated/List.java",
+            "package unrelated;\npublic class List {",
+        );
+        h.add_file(
+            "src/unrelated/LocalDate.java",
+            "package unrelated;\npublic class LocalDate {",
+        );
+        h.add_file(
+            "src/common/BaseController.java",
+            "package common;\npublic class BaseController<T> {\n    @GetMapping(\"/base\") public T get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/R.java",
+            "package common;\npublic class R<T> { public T data; }\n",
+        );
+        h.add_file(
+            "src/api/CleanBaseController.java",
+            "package api;\nimport common.BaseController;\nimport common.R;\nimport java.time.*;\n@RestController\npublic class CleanBaseController extends BaseController<String> {\n    @GetMapping(\"/wrap\") public R<String> wrap() { return null; }\n    @GetMapping(\"/list\") public List<String> list() { return null; }\n    @GetMapping(\"/date\") public LocalDate date() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/api/CleanBaseController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 4);
+
+        let filtered = filter_export(export, &ids).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("CleanBaseController filter_export should not be blocked by utility String.kt or unrelated List/LocalDate");
+
+        h.select_paths(&["src/api/CleanBaseController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 4);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("CleanBaseController selection scan should not be blocked");
+    }
+
+    #[test]
+    fn broken_kotlin_file_with_preceding_helper_retains_filename_hint_for_explicit_import() {
+        for broken_dto in [
+            "package dto\nclass Helper {\n    val s = \"unterminated\n}\ndata class UserDto(val id: Long)\n",
+            "package dto\nfun helper() {\n    val s = \"unterminated\n}\ndata class UserDto(val id: Long)\n",
+        ] {
+            let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+            ]);
+            h.add_file("src/dto/UserDto.kt", broken_dto);
+            h.add_file(
+                "src/api/ApiController.kt",
+                "package api\nimport dto.UserDto\n@RestController\n@RequestMapping(\"/api\")\nclass ApiController {\n    @GetMapping(\"/user\")\n    fun getUser(): UserDto = throw RuntimeException()\n}\n",
+            );
+            host::storage::set(
+                "config:/project",
+                &serde_json::to_string(&Config {
+                    project_id: "123".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+            let export = scan(&h.invocation(), "project").unwrap();
+            assert_eq!(export.endpoints.len(), 1);
+            let id = export.endpoints[0].operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let filtered = filter_export(export, &[id]).unwrap();
+            assert!(
+                filtered
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("src/dto/UserDto.kt")),
+                "filter_export should retain src/dto/UserDto.kt: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&["src/api/ApiController.kt"]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("src/dto/UserDto.kt")),
+                "selection scan should retain src/dto/UserDto.kt: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn generic_controller_and_method_type_params_are_not_matched_to_unrelated_broken_classes() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/other/T.java", "package other;\npublic class T {\n");
+        h.add_file("src/other/K.java", "package other;\npublic class K {\n");
+        h.add_file(
+            "src/base/Base.java",
+            "package base;\npublic class Base<V> {\n    @GetMapping(\"/item\") public V getItem() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/api/ApiController.java",
+            "package api;\nimport base.Base;\n@RestController\n@RequestMapping(\"/api\")\npublic class ApiController<T> extends Base<T> {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @PostMapping(\"/echo\") public <K> String echo(@RequestBody K body) { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ping_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/ping")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let all_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/api/ApiController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(all_ids.len(), 3);
+
+        let ping_filtered = filter_export(export.clone(), &[ping_id]).unwrap();
+        assert!(
+            ping_filtered.warnings.is_empty(),
+            "{:?}",
+            ping_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ping_filtered)
+            .expect("/api/ping should not be blocked by unrelated other/T.java or other/K.java");
+
+        let all_filtered = filter_export(export, &all_ids).unwrap();
+        assert!(
+            !all_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java") || w.contains("src/other/K.java")),
+            "controller endpoints should not attach unrelated T.java/K.java syntax errors: {:?}",
+            all_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &all_filtered)
+            .expect("generic controller endpoints should not fail syntax gate");
+
+        h.select_paths(&["src/api/ApiController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 3);
+        assert!(
+            !selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java") || w.contains("src/other/K.java")),
+            "selection scan should not attach unrelated T.java/K.java syntax errors: {:?}",
+            selected.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on generic controller should not fail syntax gate");
+    }
+
+    #[test]
+    fn escaped_kotlin_generic_parameter_names_substitute_consistently() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Box.kt",
+            "package dto\ndata class Box<`T`>(val value: `T`)\ndata class MixedBox<`T`>(val value: T)\n",
+        );
+        h.add_file(
+            "src/api/BoxController.kt",
+            "package api\nimport dto.Box\nimport dto.MixedBox\n@RestController\n@RequestMapping(\"/api\")\nclass BoxController {\n    @GetMapping(\"/box\")\n    fun getBox(): Box<String> = throw RuntimeException()\n    @GetMapping(\"/mixed\")\n    fun getMixed(): MixedBox<String> = throw RuntimeException()\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 2);
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        for model in ["BoxString", "MixedBoxString"] {
+            let schema = schemas
+                .get(model)
+                .unwrap_or_else(|| panic!("missing schema for {model}: {schemas:?}"));
+            assert_eq!(
+                schema["properties"]["value"]["type"], "string",
+                "escaped generic parameter in {model} should substitute to string: {schema:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_hint_in_broken_utility_file_does_not_shadow_parsed_enclosing_class() {
+        for broken_util in [
+            "package api\nfun ApiController.ext(x: Int",
+            "/* unterminated\npackage api\nfun ApiController.ext()",
+        ] {
+            let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+            ]);
+            h.add_file(
+                "src/api/Base.kt",
+                "package api\nopen class Base<T> {\n    @GetMapping(\"/base\")\n    fun base(): T = throw RuntimeException()\n}\n",
+            );
+            h.add_file(
+                "src/api/Controllers.kt",
+                "package api\n@RestController\n@RequestMapping(\"/api\")\nclass ApiController : Base<String>() {\n    @GetMapping(\"/ping\")\n    fun ping(): String = \"ok\"\n}\n",
+            );
+            h.add_file("src/api/ApiController.kt", broken_util);
+            host::storage::set(
+                "config:/project",
+                &serde_json::to_string(&Config {
+                    project_id: "123".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+            let export = scan(&h.invocation(), "project").unwrap();
+            let ids: Vec<String> = export
+                .endpoints
+                .iter()
+                .filter(|ep| ep.file == "src/api/Controllers.kt")
+                .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                ids.len(),
+                2,
+                "Controllers.kt should keep both /api/ping and inherited /api/base: {:?}",
+                export
+                    .endpoints
+                    .iter()
+                    .map(|ep| (&ep.file, &ep.path))
+                    .collect::<Vec<_>>()
+            );
+
+            let filtered = filter_export(export, &ids).unwrap();
+            assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+            prepare_upload_confirmation(&h.invocation(), &filtered)
+                .expect("filter_export for Controllers.kt should not be blocked by utility ApiController.kt");
+
+            h.select_paths(&["src/api/Controllers.kt"]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert_eq!(selected.endpoints.len(), 2);
+            assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+            prepare_upload_confirmation(&h.invocation(), &selected)
+                .expect("selection scan for Controllers.kt should not be blocked by utility ApiController.kt");
+        }
+    }
+
+    #[test]
+    fn concrete_binding_matching_generic_parameter_name_resolves_concrete_model() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/Item.java", "public class Item { public String id; }\n");
+        h.add_file(
+            "src/Page.java",
+            "public class Page<Item> { public Item value; }\n",
+        );
+        h.add_file(
+            "src/Base.java",
+            "public class Base<Item> {\n    @GetMapping(\"/base-item\") public Item baseItem() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/Ctrl.java",
+            "@RestController\n@RequestMapping(\"/api\")\npublic class Ctrl extends Base<Item> {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        h.add_file("src/other/T.java", "package other;\npublic class T {\n");
+        h.add_file(
+            "src/GenericCtrl.java",
+            "@RestController\n@RequestMapping(\"/generic\")\npublic class GenericCtrl<T> {\n    @GetMapping(\"/page\") public Page<T> page() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ctrl_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/Ctrl.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ctrl_ids.len(), 2);
+
+        let ctrl_filtered = filter_export(export.clone(), &ctrl_ids).unwrap();
+        assert!(
+            ctrl_filtered.warnings.is_empty(),
+            "Ctrl should have no warnings: {:?}",
+            ctrl_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ctrl_filtered)
+            .expect("Ctrl should pass syntax gate");
+
+        let schemas = ctrl_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let item_schema = schemas.get("Item").expect("Item schema should exist");
+        assert_eq!(item_schema["properties"]["id"]["type"], "string");
+        let page_schema = schemas
+            .get("PageItem")
+            .expect("PageItem schema should exist");
+        let value_prop = &page_schema["properties"]["value"];
+        assert_eq!(
+            value_prop["$ref"]
+                .as_str()
+                .or_else(|| value_prop["allOf"][0]["$ref"].as_str()),
+            Some("#/components/schemas/Item"),
+            "Page<Item>.value should reference Item: {page_schema:?}"
+        );
+
+        let generic_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/GenericCtrl.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let generic_filtered = filter_export(export, &[generic_id]).unwrap();
+        assert!(
+            !generic_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java")),
+            "GenericCtrl returning Page<T> should not match unrelated other/T.java: {:?}",
+            generic_filtered.warnings
+        );
+    }
+
+    #[test]
+    fn broken_nested_class_sharing_wildcard_imported_simple_name_does_not_block_clean_controller() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/Other.java",
+            "package api;\npublic class Other {\n    public static class UserDto {\n        public Long id;\n    }\n    public void unfinished(\n",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public Long id; }\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("Controller importing model.* should not be blocked by api.Other.UserDto");
+        let schemas = filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["id"]["type"], "integer");
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on Controller should not be blocked by api.Other.UserDto");
+    }
+
+    #[test]
+    fn type_variable_schema_cache_does_not_collide_with_concrete_model_of_same_name() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/Item.java", "public class Item { public String id; }\n");
+        h.add_file(
+            "src/Page.java",
+            "public class Page<T> { public T value; }\n",
+        );
+        h.add_file(
+            "src/AController.java",
+            "@RestController\n@RequestMapping(\"/a\")\npublic class AController<Item> {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/BController.java",
+            "@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let b_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/BController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(b_filtered.warnings.is_empty(), "{:?}", b_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_filtered)
+            .expect("concrete BController should pass syntax gate");
+
+        let resp_ref = b_filtered.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str()
+            .expect("BController response should reference a Page schema");
+        let schema_key = resp_ref
+            .strip_prefix("#/components/schemas/")
+            .expect("schema $ref should point to #/components/schemas/");
+        let schemas = b_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let page_schema = schemas
+            .get(schema_key)
+            .unwrap_or_else(|| panic!("missing {schema_key}: {schemas:?}"));
+        let value_prop = &page_schema["properties"]["value"];
+        assert_eq!(
+            value_prop["$ref"]
+                .as_str()
+                .or_else(|| value_prop["allOf"][0]["$ref"].as_str()),
+            Some("#/components/schemas/Item"),
+            "concrete Page<Item>.value should expand Item instead of reusing AController's type-var schema: {page_schema:?}"
+        );
+        let item_schema = schemas.get("Item").expect("Item schema should exist");
+        assert_eq!(item_schema["properties"]["id"]["type"], "string");
+    }
+
+    #[test]
+    fn java_generic_parameter_named_out_or_in_is_preserved() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/Box.java",
+            "public class Box<out> { public out value; }\n",
+        );
+        h.add_file(
+            "src/BoxController.java",
+            "@RestController\n@RequestMapping(\"/box\")\npublic class BoxController {\n    @GetMapping(\"/out\") public Box<String> getOut() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let box_schema = schemas
+            .get("BoxString")
+            .expect("BoxString schema should exist");
+        assert_eq!(box_schema["properties"]["value"]["type"], "string");
+    }
+
+    #[test]
+    fn broken_kotlin_utility_filename_hint_does_not_block_wildcard_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/api/UserDto.kt", "package api\nfun String.pretty() {\n");
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public Long id; }\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "Controller importing model.* should not be blocked by api/UserDto.kt utility hint",
+        );
+        let schemas = filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["id"]["type"], "integer");
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected).expect(
+            "selection scan on Controller should not be blocked by api/UserDto.kt utility hint",
+        );
+    }
+
+    #[test]
+    fn multi_module_broken_dto_blocks_own_module_without_blocking_sibling_module() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromB; }\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a_filtered = filter_export(
+            export.clone(),
+            &[id_for("module-a/src/main/java/api/AController.java")],
+        )
+        .unwrap();
+        assert!(
+            a_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-a/src/main/java/dto/UserDto.java")),
+            "AController filter_export should retain module-a broken UserDto: {:?}",
+            a_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &a_filtered).is_err());
+
+        h.select_paths(&["module-a/src/main/java/api/AController.java"]);
+        let a_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            a_selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-a/src/main/java/dto/UserDto.java")),
+            "AController selection scan should retain module-a broken UserDto: {:?}",
+            a_selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &a_selected).is_err());
+
+        let b_id = id_for("module-b/src/main/java/api/BController.java");
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(b_filtered.warnings.is_empty(), "{:?}", b_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_filtered)
+            .expect("BController filter_export should not be blocked by module-a UserDto");
+        let schemas = b_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["fromB"]["type"], "string");
+
+        h.select_paths(&["module-b/src/main/java/api/BController.java"]);
+        let b_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(b_selected.warnings.is_empty(), "{:?}", b_selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_selected)
+            .expect("BController selection scan should not be blocked by module-a UserDto");
+    }
+
+    #[test]
+    fn java_generic_parameter_named_open_is_preserved() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/Box.java",
+            "public class Box<open> { public java.util.List<open> values; }\n",
+        );
+        h.add_file(
+            "src/BoxController.java",
+            "@RestController\n@RequestMapping(\"/box\")\npublic class BoxController {\n    @GetMapping(\"/open\") public Box<String> getOpen() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let box_schema = schemas
+            .get("BoxString")
+            .expect("BoxString schema should exist");
+        assert_eq!(box_schema["properties"]["values"]["type"], "array");
+        assert_eq!(
+            box_schema["properties"]["values"]["items"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn multi_module_same_qualified_dto_gets_distinct_schema_cache_and_diagnostics() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromA; }\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/BaseDto.java",
+            "package dto;\npublic class BaseDto {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto extends BaseDto { public String fromB; }\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a_id = id_for("module-a/src/main/java/api/AController.java");
+        let a_filtered = filter_export(export.clone(), &[a_id]).unwrap();
+        assert!(a_filtered.warnings.is_empty(), "{:?}", a_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &a_filtered)
+            .expect("AController filter_export should pass");
+        let a_ref = a_filtered.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("#/components/schemas/")
+            .unwrap();
+        assert_eq!(
+            a_filtered.document["components"]["schemas"][a_ref]["properties"]["fromA"]["type"],
+            "string"
+        );
+
+        let b_id = id_for("module-b/src/main/java/api/BController.java");
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(
+            b_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-b/src/main/java/dto/BaseDto.java")),
+            "BController filter_export should retain module-b broken BaseDto: {:?}",
+            b_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &b_filtered).is_err());
+
+        h.select_paths(&["module-b/src/main/java/api/BController.java"]);
+        let b_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            b_selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-b/src/main/java/dto/BaseDto.java")),
+            "BController selection scan should retain module-b broken BaseDto: {:?}",
+            b_selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &b_selected).is_err());
+    }
+
+    #[test]
+    fn inherited_method_preserves_per_occurrence_type_variable_vs_concrete_dto() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/common/UserDto.java",
+            "package common;\npublic class UserDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/common/Base.java",
+            "package common;\nimport org.springframework.data.util.Pair;\npublic class Base<T> {\n    @GetMapping(\"/pair\") public Pair<T, UserDto> getPair() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller<UserDto> extends Base<UserDto> {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let pair_schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        assert_eq!(
+            pair_schema["properties"]["first"]["x-apifox-unresolved"],
+            "UserDto"
+        );
+        let second_ref = pair_schema["properties"]["second"]["$ref"]
+            .as_str()
+            .or_else(|| pair_schema["properties"]["second"]["allOf"][0]["$ref"].as_str())
+            .expect("Pair.second should reference concrete common.UserDto");
+        let dto_key = second_ref
+            .strip_prefix("#/components/schemas/")
+            .expect("schema ref");
+        assert_eq!(
+            export.document["components"]["schemas"][dto_key]["properties"]["name"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn cross_module_broken_enclosing_controller_does_not_block_sibling_module() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/api/Controller.java",
+            "package api;\npublic class Controller {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/common/Base.java",
+            "package common;\npublic class Base<T> {\n    @GetMapping(\"/base\") public T base() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\n@RequestMapping(\"/b\")\npublic class Controller extends Base<String> {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "module-b/src/main/java/api/Controller.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        let filtered = filter_export(export, &ids).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "module-b Controller filter_export should not be blocked by module-a Controller",
+        );
+
+        h.select_paths(&["module-b/src/main/java/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 2);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected).expect(
+            "module-b Controller selection scan should not be blocked by module-a Controller",
+        );
+    }
+
+    #[test]
+    fn broken_hutool_tree_config_does_not_corrupt_tree_keys_and_blocks_tree_endpoints_only() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/config/TreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class TreeConfig {\n    static { TreeNodeConfig.DEFAULT_CONFIG.setIdKey(\"id\"); }\n}\n",
+        );
+        h.add_file(
+            "src/config/WipTreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class WipTreeConfig {\n    static { TreeNodeConfig.DEFAULT_CONFIG.setIdKey(\"draftId\"); }\n",
+        );
+        h.add_file(
+            "src/dto/SimpleDto.java",
+            "package dto;\npublic class SimpleDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/api/TreeController.java",
+            "package api;\nimport cn.hutool.core.lang.tree.Tree;\nimport dto.SimpleDto;\n@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @GetMapping(\"/dto\") public SimpleDto dto() { return null; }\n    @GetMapping(\"/tree\") public Tree<Long> tree() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ping_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/ping")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dto_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/dto")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tree_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/tree")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let ping_filtered = filter_export(export.clone(), &[ping_id]).unwrap();
+        assert!(
+            ping_filtered.warnings.is_empty(),
+            "{:?}",
+            ping_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ping_filtered)
+            .expect("/api/ping should not be blocked by WipTreeConfig.java");
+
+        let dto_filtered = filter_export(export.clone(), &[dto_id]).unwrap();
+        assert!(
+            dto_filtered.warnings.is_empty(),
+            "ordinary DTO endpoint should not receive Tree config warning: {:?}",
+            dto_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &dto_filtered)
+            .expect("/api/dto should not be blocked by WipTreeConfig.java");
+
+        let tree_filtered = filter_export(export, &[tree_id]).unwrap();
+        assert!(
+            tree_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/config/WipTreeConfig.java")),
+            "Tree endpoint filter_export should retain WipTreeConfig.java warning: {:?}",
+            tree_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &tree_filtered).is_err());
+
+        let tree_ref =
+            tree_filtered.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("#/components/schemas/")
+                .unwrap();
+        assert!(
+            tree_filtered.document["components"]["schemas"][tree_ref]["properties"]["id"]
+                .is_object(),
+            "WipTreeConfig should not corrupt clean Tree id key: {:?}",
+            tree_filtered.document["components"]["schemas"][tree_ref]
+        );
+    }
+
+    #[test]
+    fn inherited_route_constant_resolves_in_declaring_base_before_broken_subclass_type() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/base\";\n    public static final String SUB = \"/sub\";\n}\n",
+        );
+        h.add_file(
+            "src/common/Base.java",
+            "package common;\nimport routing.Routes;\n@RequestMapping(Routes.BASE)\npublic class Base {\n    @GetMapping(Routes.SUB) public String item() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/api/Routes.java",
+            "package api;\npublic class Routes {\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\npublic class Controller extends Base {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ep = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .expect("inherited endpoint should be exported");
+        assert_eq!(ep.path, "/base/sub");
+        let id = ep.operation["operationId"].as_str().unwrap().to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "inherited route constant should not be vetoed by unrelated broken api/Routes.java",
+        );
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert_eq!(selected.endpoints[0].path, "/base/sub");
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on inherited controller should pass");
+    }
+
+    #[test]
+    fn inherited_query_model_parameter_preserves_subclass_module_binding() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/Filter.java",
+            "package dto;\npublic class Filter { public String keyword; }\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/Filter.java",
+            "package dto;\npublic class Filter {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/common/Base.java",
+            "package common;\npublic class Base<T> {\n    @GetMapping(\"/find\") public String find(T filter) { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport common.Base;\nimport dto.Filter;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController extends Base<Filter> {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ep = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "module-a/src/main/java/api/AController.java")
+            .expect("AController endpoint should be exported");
+        let id = ep.operation["operationId"].as_str().unwrap().to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("AController inherited query model should not be blocked by module-b Filter");
+        let params = filtered.endpoints[0].operation["parameters"]
+            .as_array()
+            .expect("parameters should be an array");
+        assert!(
+            params.iter().any(|p| p["name"] == "keyword"),
+            "Filter.keyword query param should be expanded: {params:?}"
+        );
+
+        h.select_paths(&["module-a/src/main/java/api/AController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on AController should pass");
+    }
+
+    #[test]
+    fn broken_file_with_local_default_config_variable_does_not_block_tree_endpoints() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/config/LocalTreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class LocalTreeConfig {\n    static final TreeNodeConfig DEFAULT_CONFIG = new TreeNodeConfig();\n",
+        );
+        h.add_file(
+            "src/api/TreeController.java",
+            "@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/tree\") public cn.hutool.core.lang.tree.Tree<Long> tree() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let id = export.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("Tree endpoint should not be blocked by local DEFAULT_CONFIG variable");
+
+        h.select_paths(&["src/api/TreeController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on TreeController should pass");
+    }
+
+    #[test]
+    fn member_class_shadows_controller_type_parameter() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/ApiController.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api")
+public class ApiController<T> {
+    public static class T {
+        public String id;
+    }
+
+    @GetMapping("/own")
+    public T own() {
+        return new T();
+    }
+}
+"#,
+        );
+        h.add_file(
+            "src/api/Base.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+public class Base<T> {
+    public static class T {
+        public String code;
+    }
+
+    @GetMapping("/inherited")
+    public T inherited() {
+        return new T();
+    }
+}
+"#,
+        );
+        h.add_file(
+            "src/api/SubController.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/sub")
+public class SubController extends Base<String> {
+}
+"#,
+        );
+
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let all = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(all.endpoints.len(), 2);
+        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+        prepare_upload_confirmation(&h.invocation(), &all)
+            .expect("member-class shadowing scan should pass");
+
+        let spec = &all.document;
+        let own_schema = &spec["paths"]["/api/own"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let own_ref = own_schema["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("own should have $ref: {spec}"));
+        let own_name = own_ref.strip_prefix("#/components/schemas/").unwrap();
+        assert!(
+            spec["components"]["schemas"][own_name]["properties"]["id"].is_object(),
+            "own member class T should expand id property: {spec}"
+        );
+
+        let inherited_schema = &spec["paths"]["/sub/inherited"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        let inherited_ref = inherited_schema["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("inherited should have $ref: {spec}"));
+        let inherited_name = inherited_ref.strip_prefix("#/components/schemas/").unwrap();
+        assert!(
+            spec["components"]["schemas"][inherited_name]["properties"]["code"].is_object(),
+            "inherited member class Base.T should expand code property: {spec}"
+        );
+    }
+
+    #[test]
+    fn external_class_veto_respects_workspace_module_dependencies() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></project>\n",
+        );
+        h.add_file(
+            "module-b/pom.xml",
+            "<project><parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>module-b</artifactId></project>\n",
+        );
+        h.add_file(
+            "module-c/pom.xml",
+            "<project><parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>module-c</artifactId><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>module-b</artifactId><version>1.0.0</version></dependency></dependencies></project>\n",
+        );
+        h.add_file(
+            "module-d/build.gradle.kts",
+            "dependencies {\n    implementation(project(\":module-b\"))\n}\n",
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert!(
+            module_deps
+                .get("module-c")
+                .is_some_and(|d| d.contains("module-b")),
+            "Maven module-c should depend on module-b: {module_deps:?}"
+        );
+        assert!(
+            module_deps
+                .get("module-d")
+                .is_some_and(|d| d.contains("module-b")),
+            "Gradle module-d should depend on module-b: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("module-a"),
+            "independent module-a should have no deps: {module_deps:?}"
+        );
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String id; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_b = source::broken_source_summary(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（module-b/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let ctrl_a_explicit = source::parse(
+            "module-a/src/main/java/api/AExplicitController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a-exp\")\npublic class AExplicitController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_a_wild = source::parse(
+            "module-a/src/main/java/api/AWildController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/a-wild\")\npublic class AWildController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_b = source::parse(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_c = source::parse(
+            "module-c/src/main/java/api/CController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/c\")\npublic class CController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_d = source::parse(
+            "module-d/src/main/java/api/DController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/d\")\npublic class DController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[
+                ext_dto,
+                ctrl_a_explicit,
+                ctrl_a_wild,
+                ctrl_b,
+                ctrl_c,
+                ctrl_d,
+            ],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_b],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        assert!(
+            ep_for("module-a/src/main/java/api/AExplicitController.java")
+                .warnings
+                .is_empty(),
+            "{:?}",
+            ep_for("module-a/src/main/java/api/AExplicitController.java").warnings
+        );
+        assert!(
+            ep_for("module-a/src/main/java/api/AWildController.java")
+                .warnings
+                .is_empty(),
+            "{:?}",
+            ep_for("module-a/src/main/java/api/AWildController.java").warnings
+        );
+        for dep_ctrl in [
+            "module-b/src/main/java/api/BController.java",
+            "module-c/src/main/java/api/CController.java",
+            "module-d/src/main/java/api/DController.java",
+        ] {
+            assert!(
+                ep_for(dep_ctrl)
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("module-b/src/main/java/dto/UserDto.java")),
+                "{dep_ctrl} should be vetoed by module-b broken UserDto: {:?}",
+                ep_for(dep_ctrl).warnings
+            );
+        }
+    }
+
+    #[test]
+    fn broken_kotlin_function_local_class_does_not_shadow_wildcard_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/Helpers.kt",
+            "package api\nfun helper() {\n    class UserDto(val id: String)\n}\nfun broken(\n",
+        );
+        h.add_file(
+            "src/api/OuterHelper.kt",
+            "package api\nclass OuterHelper {\n    fun ok() {\n        class UserDto(val id: String)\n    }\n    fun broken(\n",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/api/ApiController.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class ApiController {\n    @GetMapping(\"/user\") public UserDto user() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let op_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/ApiController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[op_id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        assert!(
+            filtered.document["components"]["schemas"]["UserDto"]["properties"]["name"].is_object(),
+            "wildcard imported model.UserDto should expand name: {}",
+            filtered.document
+        );
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("ApiController filter_export should pass");
+
+        h.select_paths(&["src/api/ApiController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("ApiController selection scan should pass");
+    }
+
+    #[test]
+    fn ancestor_module_upload_prefix_warning_is_excluded_from_subclass_endpoint() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "common/.apifox-helper.properties",
+            "class.prefix.path=groovy:it\n",
+        );
+        h.add_file(
+            "common/src/main/java/base/BaseController.java",
+            "package base;\nimport org.springframework.web.bind.annotation.*;\npublic class BaseController {\n    @GetMapping(\"/inherited\") public String inherited() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "service/.apifox-helper.properties",
+            "class.prefix.path=/svc\n",
+        );
+        h.add_file(
+            "service/src/main/java/web/ServiceController.java",
+            "package web;\nimport base.BaseController;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/items\")\npublic class ServiceController extends BaseController {\n    @GetMapping(\"/own\") public String own() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "common-rules/.apifox-helper.properties",
+            "method.ignore=badExpr\n",
+        );
+        h.add_file(
+            "common-rules/src/main/java/base2/Base2Controller.java",
+            "package base2;\nimport org.springframework.web.bind.annotation.*;\npublic class Base2Controller {\n    @GetMapping(\"/inherited2\") public String inherited2() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "service2/src/main/java/web2/Service2Controller.java",
+            "package web2;\nimport base2.Base2Controller;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/items2\")\npublic class Service2Controller extends Base2Controller {\n    @GetMapping(\"/own2\") public String own2() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let svc_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "service/src/main/java/web/ServiceController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(svc_ids.len(), 2);
+        let svc_filtered = filter_export(export.clone(), &svc_ids).unwrap();
+        assert!(
+            svc_filtered.warnings.is_empty(),
+            "ServiceController should not inherit common class.prefix.path warning: {:?}",
+            svc_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &svc_filtered)
+            .expect("ServiceController filter_export should pass");
+
+        h.select_paths(&["service/src/main/java/web/ServiceController.java"]);
+        let svc_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            svc_selected.warnings.is_empty(),
+            "{:?}",
+            svc_selected.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &svc_selected)
+            .expect("ServiceController selection scan should pass");
+
+        let svc2_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "service2/src/main/java/web2/Service2Controller.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        let svc2_filtered = filter_export(export, &svc2_ids).unwrap();
+        assert!(
+            svc2_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("common-rules/.apifox-helper.properties")),
+            "Service2Controller should retain common-rules method.ignore warning: {:?}",
+            svc2_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &svc2_filtered).is_err());
+    }
+
+    #[test]
+    fn gradle_settings_project_dir_and_config_blocks_do_not_corrupt_module_deps() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            r#"
+include(":models", ":app", ":tools")
+project(":models").projectDir = file("modules/models")
+project(":app").projectDir = File(rootDir, "modules/app")
+rootProject.name = "demo"
+"#,
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+buildscript {
+    dependencies {
+        classpath(project(":tools"))
+    }
+}
+project(":tools") {
+    tasks.register("lint") {}
+}
+"#,
+        );
+        h.add_file(
+            "modules/app/build.gradle.kts",
+            r#"
+dependencies {
+    implementation(project(":models"))
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("modules/app").cloned().unwrap_or_default(),
+            BTreeSet::from(["modules/models".to_string()]),
+            "modules/app should depend only on modules/models: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key(""),
+            "root should not depend on tools from config-only project() block: {module_deps:?}"
+        );
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String id; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_models = source::broken_source_summary(
+            "modules/models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（modules/models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+        let broken_tools = source::broken_source_summary(
+            "tools/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（tools/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let root_ctrl = source::parse(
+            "src/main/java/api/RootController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/root\")\npublic class RootController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let app_ctrl = source::parse(
+            "modules/app/src/main/java/api/AppController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[ext_dto, root_ctrl, app_ctrl],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_models, broken_tools],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        assert!(
+            ep_for("src/main/java/api/RootController.java")
+                .warnings
+                .is_empty(),
+            "RootController should not be vetoed by tools/UserDto: {:?}",
+            ep_for("src/main/java/api/RootController.java").warnings
+        );
+        assert!(
+            ep_for("modules/app/src/main/java/api/AppController.java")
+                .warnings
+                .iter()
+                .any(|w| w.contains("modules/models/src/main/java/dto/UserDto.java")),
+            "AppController should be vetoed by modules/models/UserDto: {:?}",
+            ep_for("modules/app/src/main/java/api/AppController.java").warnings
+        );
+    }
+
+    #[test]
+    fn external_envelope_preserves_workspace_provenance_and_cache_isolation() {
+        let mut ext_env = source::parse(
+            "external/ext/Envelope.java",
+            "package ext;\nimport dto.UserDto;\npublic class Envelope { public UserDto data; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_env.is_external = true;
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String stale; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_models = source::broken_source_summary(
+            "models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let app_ctrl = source::parse(
+            "app/src/main/java/api/AppController.java",
+            "package api;\nimport ext.Envelope;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/env\") public Envelope env() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let other_ctrl = source::parse(
+            "other/src/main/java/api/OtherController.java",
+            "package api;\nimport ext.Envelope;\n@RestController\n@RequestMapping(\"/other\")\npublic class OtherController {\n    @GetMapping(\"/env\") public Envelope env() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let mut module_deps = std::collections::BTreeMap::new();
+        module_deps.insert("app".to_string(), BTreeSet::from(["models".to_string()]));
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+
+        for classes in [
+            vec![
+                ext_env.clone(),
+                ext_dto.clone(),
+                other_ctrl.clone(),
+                app_ctrl.clone(),
+            ],
+            vec![ext_env, ext_dto, app_ctrl, other_ctrl],
+        ] {
+            let export = openapi::generate_with_diagnostics(
+                &classes,
+                &Scope::default(),
+                "API",
+                &ctx,
+                std::slice::from_ref(&broken_models),
+                &[],
+            );
+            let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+            let app_ep = ep_for("app/src/main/java/api/AppController.java");
+            let other_ep = ep_for("other/src/main/java/api/OtherController.java");
+            assert!(
+                app_ep
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("models/src/main/java/dto/UserDto.java")),
+                "app endpoint should retain broken models/UserDto warning through external Envelope: {:?}",
+                app_ep.warnings
+            );
+            assert!(
+                other_ep.warnings.is_empty(),
+                "other endpoint should not be vetoed by unrelated models/UserDto: {:?}",
+                other_ep.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn gradle_centralized_subprojects_if_block_adds_workspace_edge() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":other\")\n",
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+subprojects {
+    if (name == "app") {
+        dependencies {
+            implementation(project(":models"))
+        }
+    }
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "centralized subprojects/if block should add app -> models: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("other") && !module_deps.contains_key(""),
+            "unrelated modules should not get models edge: {module_deps:?}"
+        );
+    }
+
+    #[test]
+    fn maven_workspace_edge_requires_matching_effective_version() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "pom.xml",
+            r#"<project>
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>demo</groupId>
+    <artifactId>root</artifactId>
+    <version>1.0</version>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>demo</groupId>
+                <artifactId>managed-models</artifactId>
+                <version>1.0</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+</project>
+"#,
+        );
+        h.add_file(
+            "models/pom.xml",
+            "<project><groupId>demo</groupId><artifactId>models</artifactId><version>2.0</version></project>\n",
+        );
+        h.add_file(
+            "managed-models/pom.xml",
+            "<project><groupId>demo</groupId><artifactId>managed-models</artifactId><version>2.0</version></project>\n",
+        );
+        h.add_file(
+            "app-old/pom.xml",
+            r#"<project>
+    <parent><groupId>demo</groupId><artifactId>root</artifactId><version>1.0</version></parent>
+    <artifactId>app-old</artifactId>
+    <dependencies>
+        <dependency><groupId>demo</groupId><artifactId>models</artifactId><version>1.0</version></dependency>
+        <dependency><groupId>demo</groupId><artifactId>managed-models</artifactId></dependency>
+    </dependencies>
+</project>
+"#,
+        );
+        h.add_file(
+            "app-new/pom.xml",
+            r#"<project>
+    <parent><groupId>demo</groupId><artifactId>root</artifactId><version>1.0</version></parent>
+    <artifactId>app-new</artifactId>
+    <dependencies>
+        <dependency><groupId>demo</groupId><artifactId>models</artifactId><version>2.0</version></dependency>
+    </dependencies>
+</project>
+"#,
+        );
+
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert!(
+            !module_deps.contains_key("app-old"),
+            "app-old (version 1.0) should not depend on workspace 2.0 modules: {module_deps:?}"
+        );
+        assert_eq!(
+            module_deps.get("app-new").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "app-new (version 2.0) should depend on workspace models 2.0: {module_deps:?}"
+        );
+    }
+
+    #[test]
+    fn gradle_relative_project_eof_plugins_and_else_branch_semantics() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            r#"
+include(":app", ":app:models", ":models", ":tools")
+project(":app:models").projectDir = file("custom/app-models")
+"#,
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+project(":app") {
+    if (name == "app") {
+        dependencies {
+            implementation(project(":models"))
+        }
+    } else {
+        dependencies {
+            implementation(project(":tools"))
+        }
+    }
+}
+"#,
+        );
+        h.add_file(
+            "app/build.gradle.kts",
+            r#"
+dependencies {
+    implementation(project("models"))
+}
+"#,
+        );
+        h.add_file("tools/build.gradle.kts", "plugins { id(\"java\") }");
+
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["custom/app-models".to_string(), "models".to_string()]),
+            "app should resolve relative project('models') to custom/app-models and exclude else-branch tools: {module_deps:?}"
+        );
+    }
+
+    #[test]
+    fn broken_dependency_module_dto_blocks_unrelated_workspace_fallback() {
+        let broken_models = source::broken_source_summary(
+            "models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+        let tools_dto = source::parse(
+            "tools/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromTools; }\n",
+        )
+        .pop()
+        .unwrap();
+        let app_ctrl = source::parse(
+            "app/src/main/java/api/AppController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let app_wild = source::parse(
+            "app/src/main/java/api/AppWildController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/app-wild\")\npublic class AppWildController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let tools_ctrl = source::parse(
+            "tools/src/main/java/api/ToolsController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/tools\")\npublic class ToolsController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let mut module_deps = std::collections::BTreeMap::new();
+        module_deps.insert("app".to_string(), BTreeSet::from(["models".to_string()]));
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[tools_dto, app_ctrl, app_wild, tools_ctrl],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_models],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        for app_file in [
+            "app/src/main/java/api/AppController.java",
+            "app/src/main/java/api/AppWildController.java",
+        ] {
+            assert!(
+                ep_for(app_file)
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("models/src/main/java/dto/UserDto.java")),
+                "{app_file} should retain broken models/UserDto warning instead of falling back to tools: {:?}",
+                ep_for(app_file).warnings
+            );
+        }
+        assert!(
+            ep_for("tools/src/main/java/api/ToolsController.java")
+                .warnings
+                .is_empty(),
+            "ToolsController should resolve its own UserDto cleanly: {:?}",
+            ep_for("tools/src/main/java/api/ToolsController.java").warnings
+        );
+    }
+
+    #[test]
+    fn gradle_nested_if_inside_dependencies_block_narrows_targets() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":tools\", \":common\")\n",
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+subprojects {
+    dependencies {
+        if (project.name == "tools") {
+            implementation(project(":models"))
+        } else if (project.name == "app") {
+            implementation(project(":common"))
+        }
+    }
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("tools").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "tools should depend on models: {module_deps:?}"
+        );
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["common".to_string()]),
+            "app should depend only on common: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("models") && !module_deps.contains_key("common"),
+            "models and common should have no edges: {module_deps:?}"
+        );
+    }
+
+    #[test]
+    fn gradle_implicit_parents_respect_project_dirs() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        h.set_project_root(Some("/workspace"));
+        h.add_file(
+            "/workspace/settings.gradle",
+            "include ':api:leaf', ':models'\nproject(':api').projectDir = file('modules/api')",
+        );
+        h.add_file("build.gradle", "subprojects { if (name == 'api') { dependencies { implementation project(':models') } } }");
+        let proj = project(&h.invocation()).unwrap();
+        let deps =
+            crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap();
+        assert_eq!(
+            deps,
+            std::collections::BTreeMap::from([(
+                "modules/api".into(),
+                BTreeSet::from(["models".into()])
+            )])
+        );
+    }
+
+    #[test]
+    fn gradle_constraints_do_not_create_dependencies() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":real\")",
+        );
+        h.add_file(
+            "app/build.gradle.kts",
+            r#"dependencies {
+            constraints { implementation(project(":models")) { because("}") } }
+            constraints.add("implementation", project(":models"))
+            implementation(project(":real"))
+        }"#,
+        );
+        let proj = project(&h.invocation()).unwrap();
+        let deps =
+            crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap();
+        assert_eq!(deps["app"], BTreeSet::from(["real".into()]));
+    }
+
+    #[test]
+    fn root_generic_binding_survives_worker_context() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/box\") public common.Box<dto.UserDto> box() { return null; } }");
+        h.add_file(
+            "worker/src/main/java/common/Box.java",
+            "package common;\npublic class Box<T> { public T item; }",
+        );
+        h.add_file(
+            "src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String rootOnly; }",
+        );
+        h.add_file(
+            "worker/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String workerOnly; }",
+        );
+        let export = scan(&h.invocation(), "project").unwrap();
+        let schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let example = schema_example(&export.document, schema);
+        assert!(example["item"].get("rootOnly").is_some(), "{example}");
+    }
+
+    #[test]
+    fn clean_external_cache_is_scoped_to_request_module() {
+        let mut classes = source::parse(
+            "external/common/Envelope.java",
+            "package common;\npublic class Envelope { public dto.UserDto data; }",
+        );
+        classes[0].is_external = true;
+        for module in ["a", "b"] {
+            classes.extend(source::parse(
+                &format!("{module}/src/main/java/dto/UserDto.java"),
+                &format!("package dto;\npublic class UserDto {{ public String {module}Only; }}"),
+            ));
+        }
+        for module in ["b", "c"] {
+            classes.extend(source::parse(&format!("{module}/src/main/java/api/C.java"), &format!("package api;\n@RestController public class C {{ @GetMapping(\"/{module}\") public common.Envelope get() {{ return null; }} }}")));
+        }
+        for _ in 0..2 {
+            let export = openapi::generate_with_diagnostics(
+                &classes,
+                &Scope::default(),
+                "API",
+                &Default::default(),
+                &[],
+                &[],
+            );
+            assert_eq!(export.endpoints.len(), 2);
+            for ep in &export.endpoints {
+                let filtered = filter_export(
+                    export.clone(),
+                    &[ep.operation["operationId"].as_str().unwrap().to_owned()],
+                )
+                .unwrap();
+                let schema =
+                    &ep.operation["responses"]["200"]["content"]["application/json"]["schema"];
+                let example = schema_example(&filtered.document, schema);
+                let field = if ep.module_path == "b" {
+                    "bOnly"
+                } else {
+                    "aOnly"
+                };
+                assert!(example["data"].get(field).is_some(), "{field}: {example}");
+            }
+            let n = classes.len();
+            classes.swap(n - 2, n - 1);
+        }
+    }
+
+    #[test]
+    fn clean_scan_prefers_declared_dependency_among_duplicate_models() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.set_project_root(Some("/workspace"));
+        h.add_file(
+            "/workspace/.apifox-helper.properties",
+            "class.prefix.path=/v1",
+        );
+        h.add_file("settings.gradle", "include ':app', ':a', ':z'");
+        h.add_file(
+            "/workspace/app/build.gradle",
+            "dependencies { implementation project(':z') }",
+        );
+        h.add_file("app/src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/user\") public dto.UserDto get() { return null; } }");
+        for module in ["a", "z"] {
+            h.add_file(
+                &format!("{module}/src/main/java/dto/UserDto.java"),
+                &format!("package dto;\npublic class UserDto {{ public String {module}Only; }}"),
+            );
+        }
+        let export = scan(&h.invocation(), "project").unwrap();
+        let schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let example = schema_example(&export.document, schema);
+        assert!(example.get("zOnly").is_some(), "{example}");
+        assert_eq!(export.rule_prefixes[""], "/v1");
     }
 }

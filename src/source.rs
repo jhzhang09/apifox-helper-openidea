@@ -77,6 +77,7 @@ pub struct Method {
     pub name: String,
     pub ty: String,
     pub annotations: Vec<Annotation>,
+    pub generics: Vec<String>,
     pub params: Vec<Field>,
     pub doc: String,
     pub start_line: u32,
@@ -119,6 +120,16 @@ pub struct Class {
     pub enum_constructors: Vec<EnumConstructor>,
     pub is_interface: bool,
     pub is_external: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct BrokenSource {
+    pub path: String,
+    pub warning: String,
+    pub package: String,
+    pub simple_names: BTreeSet<String>,
+    pub qualified_names: BTreeSet<String>,
+    pub hint_qualified_names: BTreeSet<String>,
+    pub recovery_qualified_names: BTreeSet<String>,
 }
 impl Class {
     pub fn qualified(&self) -> String {
@@ -166,7 +177,7 @@ pub fn lex(source: &str) -> Vec<Token> {
     lex_with_mode(source, false)
 }
 
-fn lex_with_mode(source: &str, kotlin: bool) -> Vec<Token> {
+pub(crate) fn lex_with_mode(source: &str, kotlin: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut line) = (0usize, 0u32);
@@ -587,6 +598,27 @@ fn doc(s: &str) -> String {
         .trim()
         .to_string()
 }
+fn parse_generic_param_name(tokens: &[Token], kotlin: bool) -> Option<String> {
+    let mut i = 0;
+    while i < tokens.len() {
+        if t(tokens, i).starts_with("/**") {
+            i += 1;
+        } else if t(tokens, i) == "@" {
+            let (_, next) = parse_annotation(tokens, i);
+            i = next.max(i + 1);
+        } else if kotlin
+            && matches!(t(tokens, i), "in" | "out" | "reified")
+            && !matches!(t(tokens, i + 1), "" | ":" | "," | ">")
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let name = t(tokens, i);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn prefix(ts: &[Token], mut i: usize) -> (Vec<Annotation>, String, usize) {
     let mut anns = Vec::new();
     let mut docs = Vec::new();
@@ -1379,7 +1411,7 @@ fn parse_tokens(
             }
             c.generics = split(&ts[p + 1..e], ",")
                 .iter()
-                .map(|v| t(v, 0).to_string())
+                .filter_map(|v| parse_generic_param_name(v, kotlin))
                 .collect();
             p = e + 1;
         }
@@ -1627,6 +1659,28 @@ fn parse_tokens(
             if t(ts, par) == "(" {
                 let end = paired(ts, par);
                 let name = t(ts, par - 1).to_string();
+                let mut method_generics = Vec::new();
+                let mut java_ret_start = n;
+                if kotlin && t(ts, n) == "fun" && t(ts, n + 1) == "<" {
+                    let ge = paired(ts, n + 1);
+                    if ge < par {
+                        method_generics = split(&ts[n + 2..ge], ",")
+                            .iter()
+                            .filter_map(|v| parse_generic_param_name(v, true))
+                            .collect();
+                    }
+                } else if !kotlin && t(ts, n) == "<" {
+                    let ge = paired(ts, n);
+                    if ge < par {
+                        method_generics = split(&ts[n + 1..ge], ",")
+                            .iter()
+                            .filter_map(|v| parse_generic_param_name(v, false))
+                            .collect();
+                        if ge + 1 < par - 1 {
+                            java_ret_start = ge + 1;
+                        }
+                    }
+                }
                 let mut after = end + 1;
                 let ty = if kotlin {
                     if t(ts, after) == ":" {
@@ -1644,7 +1698,7 @@ fn parse_tokens(
                         "Unit".into()
                     }
                 } else {
-                    joined(&ts[n..par - 1])
+                    joined(&ts[java_ret_start..par - 1])
                 };
                 while after < body_end && !matches!(t(ts, after), "{" | ";" | "=") {
                     if kotlin && ts[after].line > ts[end].line {
@@ -1718,6 +1772,7 @@ fn parse_tokens(
                         name,
                         ty,
                         annotations: anns,
+                        generics: method_generics,
                         params: split(&ts[par + 1..end], ",")
                             .iter()
                             .filter_map(|p| field(p, kotlin))
@@ -1849,4 +1904,243 @@ fn syntax_issues(ts: &[Token]) -> Vec<String> {
         .into_iter()
         .map(|t| format!("第 {} 行 {} 未闭合", t.line + 1, t.text))
         .collect()
+}
+
+fn is_type_decl_name(next: &str, kotlin: bool) -> bool {
+    (kotlin && next.len() >= 3 && next.starts_with('`') && next.ends_with('`'))
+        || (is_simple_ident(next)
+            && !matches!(
+                next,
+                "class"
+                    | "interface"
+                    | "enum"
+                    | "record"
+                    | "object"
+                    | "companion"
+                    | "where"
+                    | "extends"
+                    | "implements"
+            ))
+}
+
+fn is_header_group(ts: &[Token], start: usize, end: usize, kotlin: bool) -> bool {
+    if end >= ts.len() {
+        return false;
+    }
+    let mut brace_depth = 0usize;
+    for i in (start + 1)..end {
+        match t(ts, i) {
+            "{" => brace_depth += 1,
+            "}" => brace_depth = brace_depth.saturating_sub(1),
+            "class" | "interface" | "enum" | "record" | "object"
+                if brace_depth == 0
+                    && (i == 0 || !matches!(t(ts, i - 1), "." | "::"))
+                    && is_type_decl_name(t(ts, i + 1), kotlin) =>
+            {
+                return false;
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+pub fn broken_source_summary(path: &str, source: &str, warning: String) -> BrokenSource {
+    let kotlin = path.ends_with(".kt");
+    let ts = lex_with_mode(source, kotlin);
+    let mut package = String::new();
+    let mut i = 0;
+    while i < ts.len() {
+        if t(&ts, i) == "package" && (i == 0 || t(&ts, i - 1) != ".") {
+            i += 1;
+            let start = i;
+            while i < ts.len() && t(&ts, i) != ";" && (i == start || ts[i].line == ts[start].line) {
+                i += 1;
+            }
+            package = joined(&ts[start..i]);
+            break;
+        }
+        i += 1;
+    }
+
+    enum BlockKind {
+        Type(String),
+        NonType { closed: bool },
+    }
+    let mut simple_names = BTreeSet::new();
+    let mut qualified_names = BTreeSet::new();
+    let mut hint_qualified_names = BTreeSet::new();
+    let mut recovery_qualified_names = BTreeSet::new();
+    let mut blocks: Vec<BlockKind> = Vec::new();
+    let mut pending_type: Option<String> = None;
+    let mut saw_kotlin_top_level_non_type = false;
+    let mut idx = 0;
+    while idx < ts.len() {
+        let tok = t(&ts, idx);
+        match tok {
+            "class" | "interface" | "enum" | "record" | "object"
+                if idx == 0 || !matches!(t(&ts, idx - 1), "." | "::") =>
+            {
+                let next = t(&ts, idx + 1);
+                if is_type_decl_name(next, kotlin) {
+                    let unescaped = next.replace('`', "");
+                    let has_closed_non_type = blocks
+                        .iter()
+                        .any(|b| matches!(b, BlockKind::NonType { closed: true }));
+                    let has_unclosed_non_type = blocks
+                        .iter()
+                        .any(|b| matches!(b, BlockKind::NonType { closed: false }));
+                    if has_closed_non_type {
+                        // Completed function-local types cannot be referenced from outside.
+                    } else if has_unclosed_non_type {
+                        let last_non_type = blocks
+                            .iter()
+                            .rposition(|b| matches!(b, BlockKind::NonType { .. }))
+                            .map(|p| p + 1)
+                            .unwrap_or(0);
+                        let local_enclosing: Vec<&str> = blocks[last_non_type..]
+                            .iter()
+                            .filter_map(|b| match b {
+                                BlockKind::Type(n) => Some(n.as_str()),
+                                BlockKind::NonType { .. } => None,
+                            })
+                            .collect();
+                        for start in 0..=local_enclosing.len() {
+                            let mut parts: Vec<&str> = local_enclosing[start..].to_vec();
+                            parts.push(next);
+                            let nested = parts.join(".");
+                            if package.is_empty() {
+                                recovery_qualified_names.insert(nested.clone());
+                            } else {
+                                recovery_qualified_names.insert(format!("{package}.{nested}"));
+                            }
+                            if nested.contains('`') {
+                                let nested_unescaped = nested.replace('`', "");
+                                if package.is_empty() {
+                                    recovery_qualified_names.insert(nested_unescaped);
+                                } else {
+                                    recovery_qualified_names
+                                        .insert(format!("{package}.{nested_unescaped}"));
+                                }
+                            }
+                        }
+                        pending_type = Some(next.to_string());
+                    } else {
+                        let enclosing: Vec<&str> = blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                BlockKind::Type(n) => Some(n.as_str()),
+                                BlockKind::NonType { .. } => None,
+                            })
+                            .collect();
+                        if enclosing.is_empty() {
+                            simple_names.insert(next.to_string());
+                            if unescaped != next {
+                                simple_names.insert(unescaped.clone());
+                            }
+                        }
+                        for start in 0..=enclosing.len() {
+                            let mut parts: Vec<&str> = enclosing[start..].to_vec();
+                            parts.push(next);
+                            let nested = parts.join(".");
+                            let target_qualified = if start == 0 {
+                                if nested != next {
+                                    simple_names.insert(nested.clone());
+                                }
+                                &mut qualified_names
+                            } else {
+                                &mut recovery_qualified_names
+                            };
+                            if package.is_empty() {
+                                target_qualified.insert(nested.clone());
+                            } else {
+                                target_qualified.insert(format!("{package}.{nested}"));
+                            }
+                            if nested.contains('`') {
+                                let nested_unescaped = nested.replace('`', "");
+                                if start == 0 && nested_unescaped != unescaped {
+                                    simple_names.insert(nested_unescaped.clone());
+                                }
+                                if package.is_empty() {
+                                    target_qualified.insert(nested_unescaped);
+                                } else {
+                                    target_qualified
+                                        .insert(format!("{package}.{nested_unescaped}"));
+                                }
+                            }
+                        }
+                        pending_type = Some(next.to_string());
+                    }
+                }
+            }
+            "(" | "[" if pending_type.is_some() => {
+                let end = paired(&ts, idx);
+                if is_header_group(&ts, idx, end, kotlin) {
+                    idx = end + 1;
+                    continue;
+                }
+                pending_type = None;
+            }
+            "{" => {
+                if let Some(name) = pending_type.take() {
+                    blocks.push(BlockKind::Type(name));
+                } else {
+                    blocks.push(BlockKind::NonType {
+                        closed: paired(&ts, idx) < ts.len(),
+                    });
+                }
+            }
+            "}" => {
+                blocks.pop();
+                pending_type = None;
+            }
+            ";" | "fun" | "val" | "var" | "import" | "package" | "typealias" => {
+                if kotlin && blocks.is_empty() && matches!(tok, "fun" | "val" | "var" | "typealias")
+                {
+                    saw_kotlin_top_level_non_type = true;
+                }
+                pending_type = None;
+            }
+            _ => (),
+        }
+        idx += 1;
+    }
+
+    if let Some(stem) = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| {
+            file.strip_suffix(".java")
+                .or_else(|| file.strip_suffix(".kt"))
+        })
+        .filter(|stem| !stem.is_empty())
+    {
+        if !kotlin {
+            simple_names.insert(stem.to_string());
+            if package.is_empty() {
+                hint_qualified_names.insert(stem.to_string());
+            } else {
+                hint_qualified_names.insert(format!("{package}.{stem}"));
+            }
+        } else if !crate::schema::is_implicit_builtin_type(stem) {
+            if package.is_empty() {
+                hint_qualified_names.insert(stem.to_string());
+            } else {
+                hint_qualified_names.insert(format!("{package}.{stem}"));
+            }
+            if simple_names.is_empty() && !saw_kotlin_top_level_non_type {
+                simple_names.insert(stem.to_string());
+            }
+        }
+    }
+
+    BrokenSource {
+        path: path.to_string(),
+        warning,
+        package,
+        simple_names,
+        qualified_names,
+        hint_qualified_names,
+        recovery_qualified_names,
+    }
 }

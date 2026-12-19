@@ -70,12 +70,32 @@ pub(crate) fn temporal_format(name: &str) -> Option<&'static str> {
     })
 }
 
+/// 根模块的路径为空，仍是已绑定的工作区类型。外部类型按引用方解析嵌套字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypeOrigin {
+    Unbound,
+    Workspace(String),
+    External(String),
+}
+
+impl TypeOrigin {
+    pub(crate) fn resolved(class: &Class, request_module: Option<&str>) -> Self {
+        if class.is_external {
+            Self::External(request_module.unwrap_or_default().to_owned())
+        } else {
+            Self::Workspace(source_module_path(&class.path).to_owned())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Type {
     pub name: String,
     pub args: Vec<Type>,
     pub array: u32,
     pub nullable: bool,
+    pub(crate) is_type_var: bool,
+    pub(crate) origin: TypeOrigin,
 }
 impl Type {
     pub fn parse(s: &str) -> Self {
@@ -119,6 +139,8 @@ impl Type {
             args,
             array,
             nullable,
+            is_type_var: false,
+            origin: TypeOrigin::Unbound,
         }
     }
     pub fn simple(&self) -> &str {
@@ -143,8 +165,33 @@ impl Type {
             "[]".repeat(self.array as usize)
         )
     }
+    pub(crate) fn cache_signature(&self) -> String {
+        let prefix = match &self.origin {
+            _ if self.is_type_var => "$".to_owned(),
+            TypeOrigin::Workspace(path) if !path.is_empty() => format!("{path}::"),
+            TypeOrigin::External(path) => format!("ext-ctx:{path}::"),
+            _ => String::new(),
+        };
+        format!(
+            "{prefix}{}{}{}",
+            self.name,
+            if self.args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<{}>",
+                    self.args
+                        .iter()
+                        .map(Self::cache_signature)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            },
+            "[]".repeat(self.array as usize)
+        )
+    }
     pub fn substitute(&self, bindings: &BTreeMap<String, Type>) -> Self {
-        if let Some(t) = bindings.get(&self.name) {
+        if let Some(t) = lookup_binding(bindings, &self.name) {
             let mut t = t.clone();
             t.array += self.array;
             t.nullable |= self.nullable;
@@ -155,29 +202,113 @@ impl Type {
             ..self.clone()
         }
     }
+    pub(crate) fn substitute_in_scope(
+        &self,
+        bindings: &BTreeMap<String, Type>,
+        ctx: &Class,
+        index: &ClassIndex,
+    ) -> Self {
+        if !index.has_own_member_type(&self.name, ctx)
+            && let Some(t) = lookup_binding(bindings, &self.name)
+        {
+            let mut t = t.clone();
+            t.array += self.array;
+            t.nullable |= self.nullable;
+            return t;
+        }
+        Self {
+            is_type_var: self.is_type_var || index.is_type_param(&self.name, ctx),
+            args: self
+                .args
+                .iter()
+                .map(|a| a.substitute_in_scope(bindings, ctx, index))
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+pub(crate) fn same_type_param(declared: &str, name: &str) -> bool {
+    declared == name || declared.trim_matches('`') == name.trim_matches('`')
+}
+
+pub(crate) fn lookup_binding<'a>(
+    bindings: &'a BTreeMap<String, Type>,
+    name: &str,
+) -> Option<&'a Type> {
+    if let Some(found) = bindings.get(name) {
+        return Some(found);
+    }
+    let unescaped = name.trim_matches('`');
+    bindings
+        .iter()
+        .find(|(k, _)| k.trim_matches('`') == unescaped)
+        .map(|(_, v)| v)
 }
 
 pub(crate) enum ResolveOutcome<'a> {
     Found(&'a Class),
     Ambiguous(BTreeSet<String>),
+    Broken {
+        warnings: Vec<String>,
+        qualified: Option<String>,
+    },
     Missing,
+}
+
+pub(crate) fn source_module_path(path: &str) -> &str {
+    path.rsplit_once("/src/").map_or("", |(prefix, _)| prefix)
+}
+
+fn class_module_id(c: &Class) -> String {
+    if c.is_external {
+        String::new()
+    } else {
+        source_module_path(&c.path).to_string()
+    }
+}
+
+fn class_cache_id(c: &Class) -> String {
+    let module = class_module_id(c);
+    if module.is_empty() {
+        c.qualified()
+    } else {
+        format!("{module}::{}", c.qualified())
+    }
 }
 
 pub(crate) struct ClassIndex<'a> {
     classes: &'a [Class],
     qualified: Vec<String>,
-    by_qualified: HashMap<String, usize>,
+    by_qualified: HashMap<String, Vec<usize>>,
     by_simple: HashMap<&'a str, Vec<usize>>,
+    broken_sources: &'a [source::BrokenSource],
+    module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> ClassIndex<'a> {
     pub(crate) fn new(classes: &'a [Class]) -> Self {
+        Self::with_broken(classes, &[])
+    }
+
+    pub(crate) fn with_broken(
+        classes: &'a [Class],
+        broken_sources: &'a [source::BrokenSource],
+    ) -> Self {
+        Self::with_broken_and_deps(classes, broken_sources, BTreeMap::new())
+    }
+
+    pub(crate) fn with_broken_and_deps(
+        classes: &'a [Class],
+        broken_sources: &'a [source::BrokenSource],
+        module_deps: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
         let mut qualified = Vec::with_capacity(classes.len());
-        let mut by_qualified = HashMap::with_capacity(classes.len());
+        let mut by_qualified: HashMap<String, Vec<usize>> = HashMap::with_capacity(classes.len());
         let mut by_simple: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(classes.len());
         for (idx, class) in classes.iter().enumerate() {
             let q = class.qualified();
-            by_qualified.entry(q.clone()).or_insert(idx);
+            by_qualified.entry(q.clone()).or_default().push(idx);
             qualified.push(q);
             by_simple.entry(class.name.as_str()).or_default().push(idx);
         }
@@ -186,15 +317,359 @@ impl<'a> ClassIndex<'a> {
             qualified,
             by_qualified,
             by_simple,
+            broken_sources,
+            module_deps,
         }
     }
 
-    pub(crate) fn get_qualified(&self, q: &str) -> Option<&'a Class> {
-        self.by_qualified.get(q).map(|&idx| &self.classes[idx])
+    fn get_qualified_for(&self, q: &str, ctx: &Class) -> Option<&'a Class> {
+        self.get_qualified_for_with_request_mod(q, ctx, None)
+    }
+
+    fn get_qualified_for_with_request_mod(
+        &self,
+        q: &str,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> Option<&'a Class> {
+        let indices = self.by_qualified.get(q)?;
+        let effective_mod = self.effective_request_module(ctx, req_mod);
+        let deps = effective_mod.and_then(|m| self.module_deps.get(m));
+        indices
+            .iter()
+            .find(|&&idx| {
+                let c = &self.classes[idx];
+                !c.is_external && effective_mod.is_some_and(|m| source_module_path(&c.path) == m)
+            })
+            .or_else(|| {
+                indices.iter().find(|&&idx| {
+                    let c = &self.classes[idx];
+                    !c.is_external && deps.is_some_and(|d| d.contains(source_module_path(&c.path)))
+                })
+            })
+            .or_else(|| indices.iter().find(|&&idx| !self.classes[idx].is_external))
+            .or_else(|| indices.first())
+            .map(|&idx| &self.classes[idx])
+    }
+
+    pub(crate) fn get_qualified_in_module(&self, q: &str, module: &str) -> Option<&'a Class> {
+        self.by_qualified.get(q).and_then(|indices| {
+            indices
+                .iter()
+                .find(|&&idx| {
+                    let c = &self.classes[idx];
+                    !c.is_external && source_module_path(&c.path) == module
+                })
+                .map(|&idx| &self.classes[idx])
+        })
+    }
+
+    pub(crate) fn resolve_qualified(&self, q: &str, ctx: &Class) -> ResolveOutcome<'a> {
+        self.resolve_qualified_with_request_mod(q, ctx, None)
+    }
+
+    pub(crate) fn resolve_qualified_with_request_mod(
+        &self,
+        q: &str,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
+        if let Some(c) = self.get_qualified_for_with_request_mod(q, ctx, req_mod) {
+            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+        }
+        let ctx_mod = (!ctx.is_external)
+            .then(|| source_module_path(&ctx.path))
+            .or(req_mod);
+        let broken = self.broken_for_qualified(q, true, ctx_mod);
+        if !broken.is_empty() {
+            return ResolveOutcome::Broken {
+                warnings: broken,
+                qualified: Some(q.to_string()),
+            };
+        }
+        ResolveOutcome::Missing
     }
 
     pub(crate) fn contains_qualified(&self, q: &str) -> bool {
         self.by_qualified.contains_key(q)
+    }
+
+    fn has_workspace_qualified_in_module(&self, qualified: &str, module: &str) -> bool {
+        self.by_qualified.get(qualified).is_some_and(|indices| {
+            indices.iter().any(|&idx| {
+                let c = &self.classes[idx];
+                !c.is_external && source_module_path(&c.path) == module
+            })
+        })
+    }
+
+    fn broken_matches_qualified(
+        &self,
+        broken: &source::BrokenSource,
+        qualified: &str,
+        allow_inferred: bool,
+        ctx_mod: Option<&str>,
+    ) -> bool {
+        let broken_mod = source_module_path(&broken.path);
+        let mut candidate = qualified;
+        loop {
+            let parsed_enclosing_in_ctx_mod = candidate != qualified
+                && ctx_mod.is_some_and(|m| {
+                    broken_mod != m && self.has_workspace_qualified_in_module(candidate, m)
+                });
+            if !parsed_enclosing_in_ctx_mod {
+                if broken.qualified_names.contains(candidate) {
+                    return true;
+                }
+                if allow_inferred && !self.has_workspace_qualified_in_module(candidate, broken_mod)
+                {
+                    if broken.hint_qualified_names.contains(candidate)
+                        || broken.recovery_qualified_names.contains(candidate)
+                    {
+                        return true;
+                    }
+                    if broken.package.is_empty() {
+                        let rel = candidate.replace('.', "/");
+                        let simple = candidate.rsplit('.').next().unwrap_or(candidate);
+                        for ext in ["java", "kt"] {
+                            if ext == "kt" && is_implicit_builtin_type(simple) {
+                                continue;
+                            }
+                            let suffix = format!("/{rel}.{ext}");
+                            if broken.path == format!("{rel}.{ext}")
+                                || broken.path.ends_with(&suffix)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((parent, _)) = candidate.rsplit_once('.') else {
+                break;
+            };
+            if !broken.package.is_empty() && parent.len() <= broken.package.len() {
+                break;
+            }
+            candidate = parent;
+        }
+        false
+    }
+
+    fn broken_for_qualified(
+        &self,
+        qualified: &str,
+        allow_inferred: bool,
+        ctx_mod: Option<&str>,
+    ) -> Vec<String> {
+        if self.broken_sources.is_empty() || qualified.is_empty() {
+            return Vec::new();
+        }
+        self.broken_sources
+            .iter()
+            .filter(|b| self.broken_matches_qualified(b, qualified, allow_inferred, ctx_mod))
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn broken_for_qualified_in_module(
+        &self,
+        qualified: &str,
+        module: &str,
+        allow_inferred: bool,
+    ) -> Vec<String> {
+        if self.broken_sources.is_empty() || qualified.is_empty() {
+            return Vec::new();
+        }
+        self.broken_sources
+            .iter()
+            .filter(|b| {
+                source_module_path(&b.path) == module
+                    && self.broken_matches_qualified(b, qualified, allow_inferred, Some(module))
+            })
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn effective_request_module<'b>(
+        &self,
+        ctx: &'b Class,
+        req_mod: Option<&'b str>,
+    ) -> Option<&'b str> {
+        if !ctx.is_external {
+            Some(source_module_path(&ctx.path))
+        } else {
+            req_mod
+        }
+    }
+
+    fn is_relevant_workspace_module_for_external(
+        &self,
+        ctx: &Class,
+        req_mod: Option<&str>,
+        broken_mod: &str,
+    ) -> bool {
+        let Some(effective_mod) = self.effective_request_module(ctx, req_mod) else {
+            return false;
+        };
+        broken_mod == effective_mod
+            || self
+                .module_deps
+                .get(effective_mod)
+                .is_some_and(|deps| deps.contains(broken_mod))
+    }
+
+    fn broken_for_qualified_in_relevant_modules(
+        &self,
+        qualified: &str,
+        ctx: &Class,
+        req_mod: Option<&str>,
+        allow_inferred: bool,
+    ) -> Vec<String> {
+        if self.broken_sources.is_empty() || qualified.is_empty() {
+            return Vec::new();
+        }
+        let ctx_mod = self.effective_request_module(ctx, req_mod);
+        self.broken_sources
+            .iter()
+            .filter(|b| {
+                self.is_relevant_workspace_module_for_external(
+                    ctx,
+                    req_mod,
+                    source_module_path(&b.path),
+                ) && self.broken_matches_qualified(b, qualified, allow_inferred, ctx_mod)
+            })
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn resolve_found_or_broken_with_request_mod(
+        &self,
+        c: &'a Class,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
+        if c.is_external {
+            let qualified = c.qualified();
+            let warnings =
+                self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
+            if !warnings.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings,
+                    qualified: Some(qualified),
+                };
+            }
+        } else {
+            let c_mod = source_module_path(&c.path);
+            let effective_mod = self.effective_request_module(ctx, req_mod);
+            if effective_mod.is_some_and(|m| m != c_mod) {
+                let qualified = c.qualified();
+                let warnings =
+                    self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
+                if !warnings.is_empty() {
+                    return ResolveOutcome::Broken {
+                        warnings,
+                        qualified: Some(qualified),
+                    };
+                }
+            }
+        }
+        ResolveOutcome::Found(c)
+    }
+
+    pub(crate) fn has_own_member_type(&self, name: &str, ctx: &Class) -> bool {
+        if name.contains('.') {
+            return false;
+        }
+        let ctx_mod = source_module_path(&ctx.path);
+        let mut buf = String::new();
+        if !ctx.package.is_empty() {
+            buf.push_str(&ctx.package);
+            buf.push('.');
+        }
+        buf.push_str(&ctx.name);
+        buf.push('.');
+        buf.push_str(name);
+        self.get_qualified_for(&buf, ctx).is_some()
+            || !self
+                .broken_for_qualified_in_module(&buf, ctx_mod, false)
+                .is_empty()
+    }
+
+    pub(crate) fn is_type_param(&self, name: &str, ctx: &Class) -> bool {
+        if name.contains('.') {
+            return false;
+        }
+        let ctx_mod = source_module_path(&ctx.path);
+        let mut buf = String::new();
+        let mut enclosing = ctx.name.as_str();
+        loop {
+            buf.clear();
+            if !ctx.package.is_empty() {
+                buf.push_str(&ctx.package);
+                buf.push('.');
+            }
+            buf.push_str(enclosing);
+            let enclosing_len = buf.len();
+            buf.push('.');
+            buf.push_str(name);
+            if self.get_qualified_for(&buf, ctx).is_some()
+                || !self
+                    .broken_for_qualified_in_module(&buf, ctx_mod, false)
+                    .is_empty()
+            {
+                return false;
+            }
+            buf.truncate(enclosing_len);
+            let has_param = if enclosing == ctx.name {
+                ctx.generics.iter().any(|g| same_type_param(g, name))
+            } else {
+                self.get_qualified_for(&buf, ctx)
+                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
+            };
+            if has_param {
+                return true;
+            }
+            match enclosing.rsplit_once('.') {
+                Some((parent, _)) => enclosing = parent,
+                None => break,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn collect_type_params(&self, ctx: &Class) -> BTreeSet<String> {
+        let mut params: BTreeSet<String> = ctx
+            .generics
+            .iter()
+            .filter(|g| self.is_type_param(g, ctx))
+            .cloned()
+            .collect();
+        let mut buf = String::new();
+        let mut enclosing = ctx.name.as_str();
+        while let Some((parent, _)) = enclosing.rsplit_once('.') {
+            enclosing = parent;
+            buf.clear();
+            if !ctx.package.is_empty() {
+                buf.push_str(&ctx.package);
+                buf.push('.');
+            }
+            buf.push_str(enclosing);
+            if let Some(outer) = self.get_qualified_for(&buf, ctx) {
+                for g in &outer.generics {
+                    if self.is_type_param(g, ctx) {
+                        params.insert(g.clone());
+                    }
+                }
+            }
+        }
+        params
     }
 
     pub(crate) fn resolve(
@@ -203,16 +678,56 @@ impl<'a> ClassIndex<'a> {
         ctx: &Class,
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
+        self.resolve_with_request_mod(name, ctx, respect_external, None)
+    }
+
+    pub(crate) fn resolve_with_request_mod(
+        &self,
+        name: &str,
+        ctx: &Class,
+        respect_external: bool,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
+        let ctx_mod = source_module_path(&ctx.path);
+        let broken_ctx_mod = self.effective_request_module(ctx, req_mod);
         if name.contains('.') {
-            if let Some(c) = self.get_qualified(name) {
-                return ResolveOutcome::Found(c);
+            if let Some(c) = self.get_qualified_for_with_request_mod(name, ctx, req_mod) {
+                return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+            }
+            let broken = self.broken_for_qualified(name, true, broken_ctx_mod);
+            if !broken.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken,
+                    qualified: Some(name.to_string()),
+                };
             }
             if let Some((head, tail)) = name.split_once('.') {
-                if let ResolveOutcome::Found(outer) = self.resolve(head, ctx, false) {
-                    let candidate = format!("{}.{tail}", outer.qualified());
-                    if let Some(c) = self.get_qualified(&candidate) {
-                        return ResolveOutcome::Found(c);
+                match self.resolve_with_request_mod(head, ctx, false, req_mod) {
+                    ResolveOutcome::Found(outer) => {
+                        let candidate = format!("{}.{tail}", outer.qualified());
+                        if let Some(c) =
+                            self.get_qualified_for_with_request_mod(&candidate, ctx, req_mod)
+                        {
+                            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+                        }
+                        let broken = self.broken_for_qualified(&candidate, true, broken_ctx_mod);
+                        if !broken.is_empty() {
+                            return ResolveOutcome::Broken {
+                                warnings: broken,
+                                qualified: Some(candidate),
+                            };
+                        }
                     }
+                    ResolveOutcome::Broken {
+                        warnings,
+                        qualified,
+                    } => {
+                        return ResolveOutcome::Broken {
+                            warnings,
+                            qualified: qualified.map(|q| format!("{q}.{tail}")),
+                        };
+                    }
+                    ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
                 }
                 for imp in ctx
                     .imports
@@ -220,8 +735,27 @@ impl<'a> ClassIndex<'a> {
                     .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(head))
                 {
                     let candidate = format!("{imp}.{tail}");
-                    if let Some(c) = self.get_qualified(&candidate) {
-                        return ResolveOutcome::Found(c);
+                    if let Some(c) =
+                        self.get_qualified_for_with_request_mod(&candidate, ctx, req_mod)
+                    {
+                        return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+                    }
+                    let broken: Vec<String> = self
+                        .broken_sources
+                        .iter()
+                        .filter(|b| {
+                            self.broken_matches_qualified(b, &candidate, true, broken_ctx_mod)
+                                || self.broken_matches_qualified(b, imp, true, broken_ctx_mod)
+                        })
+                        .map(|b| b.warning.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    if !broken.is_empty() {
+                        return ResolveOutcome::Broken {
+                            warnings: broken,
+                            qualified: Some(candidate),
+                        };
                     }
                 }
             }
@@ -237,8 +771,15 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(enclosing);
             buf.push('.');
             buf.push_str(name);
-            if let Some(c) = self.get_qualified(&buf) {
-                return ResolveOutcome::Found(c);
+            if let Some(c) = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod) {
+                return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+            }
+            let broken = self.broken_for_qualified_in_module(&buf, ctx_mod, false);
+            if !broken.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken,
+                    qualified: Some(buf),
+                };
             }
             match enclosing.rsplit_once('.') {
                 Some((parent, _)) => enclosing = parent,
@@ -255,8 +796,20 @@ impl<'a> ClassIndex<'a> {
         if !explicit.is_empty() {
             return if explicit.len() > 1 {
                 ResolveOutcome::Ambiguous(explicit.into_iter().map(str::to_owned).collect())
-            } else if let Some(c) = explicit.first().and_then(|w| self.get_qualified(w)) {
-                ResolveOutcome::Found(c)
+            } else if let Some(w) = explicit.first() {
+                if let Some(c) = self.get_qualified_for_with_request_mod(w, ctx, req_mod) {
+                    self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
+                } else {
+                    let broken = self.broken_for_qualified(w, true, broken_ctx_mod);
+                    if !broken.is_empty() {
+                        ResolveOutcome::Broken {
+                            warnings: broken,
+                            qualified: Some((*w).to_string()),
+                        }
+                    } else {
+                        ResolveOutcome::Missing
+                    }
+                }
             } else {
                 ResolveOutcome::Missing
             };
@@ -267,8 +820,26 @@ impl<'a> ClassIndex<'a> {
             buf.push('.');
         }
         buf.push_str(name);
-        if let Some(c) = self.get_qualified(&buf) {
-            return ResolveOutcome::Found(c);
+        if let Some(c) = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod) {
+            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
+        }
+        let broken_same_pkg: Vec<String> = self
+            .broken_sources
+            .iter()
+            .filter(|b| {
+                (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
+                    || source_module_path(&b.path) == ctx_mod)
+                    && self.broken_matches_qualified(b, &buf, false, broken_ctx_mod)
+            })
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !broken_same_pkg.is_empty() {
+            return ResolveOutcome::Broken {
+                warnings: broken_same_pkg,
+                qualified: Some(buf),
+            };
         }
         let external = if respect_external {
             Schemas::external_name(name, ctx)
@@ -276,22 +847,58 @@ impl<'a> ClassIndex<'a> {
             String::new()
         };
         let mut wildcard = BTreeSet::new();
+        let mut broken_wildcard = BTreeSet::new();
+        let mut broken_wildcard_qualified = None;
         for p in ctx.imports.iter().filter_map(|i| i.strip_suffix(".*")) {
             buf.clear();
             buf.push_str(p);
             buf.push('.');
             buf.push_str(name);
-            if self.contains_qualified(&buf)
+            let resolved_in_index = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod);
+            if resolved_in_index.is_some()
                 || (respect_external && external != name && external == buf)
             {
                 wildcard.insert(buf.clone());
             }
+            for b in self.broken_sources {
+                let broken_mod = source_module_path(&b.path);
+                let broken_applies = match resolved_in_index {
+                    Some(found) if found.is_external => {
+                        self.is_relevant_workspace_module_for_external(ctx, req_mod, broken_mod)
+                    }
+                    Some(found) => {
+                        let found_mod = source_module_path(&found.path);
+                        broken_mod == ctx_mod
+                            || broken_mod == found_mod
+                            || (broken_ctx_mod.is_some_and(|m| m != found_mod)
+                                && self.is_relevant_workspace_module_for_external(
+                                    ctx, req_mod, broken_mod,
+                                ))
+                    }
+                    None => true,
+                };
+                if broken_applies && self.broken_matches_qualified(b, &buf, false, broken_ctx_mod) {
+                    broken_wildcard.insert(b.warning.clone());
+                    if broken_wildcard_qualified.is_none() {
+                        broken_wildcard_qualified = Some(buf.clone());
+                    }
+                }
+            }
+        }
+        if !broken_wildcard.is_empty() {
+            return ResolveOutcome::Broken {
+                warnings: broken_wildcard.into_iter().collect(),
+                qualified: broken_wildcard_qualified,
+            };
         }
         if !wildcard.is_empty() {
             return if wildcard.len() > 1 {
                 ResolveOutcome::Ambiguous(wildcard)
-            } else if let Some(c) = wildcard.first().and_then(|w| self.get_qualified(w)) {
-                ResolveOutcome::Found(c)
+            } else if let Some(c) = wildcard
+                .first()
+                .and_then(|w| self.get_qualified_for_with_request_mod(w, ctx, req_mod))
+            {
+                self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
             } else {
                 ResolveOutcome::Missing
             };
@@ -299,6 +906,64 @@ impl<'a> ClassIndex<'a> {
         // 已知外部通配 import 不能被项目其他包中的同名类抢占。
         if respect_external && external != name {
             return ResolveOutcome::Missing;
+        }
+        if !is_implicit_builtin_type(name) {
+            let mut broken_recovery = BTreeSet::new();
+            let mut broken_recovery_qualified = None;
+            buf.clear();
+            if !ctx.package.is_empty() {
+                buf.push_str(&ctx.package);
+                buf.push('.');
+            }
+            buf.push_str(name);
+            for b in self.broken_sources {
+                if self.broken_matches_qualified(b, &buf, true, broken_ctx_mod) {
+                    broken_recovery.insert(b.warning.clone());
+                    if broken_recovery_qualified.is_none() {
+                        broken_recovery_qualified = Some(buf.clone());
+                    }
+                }
+            }
+            for p in ctx.imports.iter().filter_map(|i| i.strip_suffix(".*")) {
+                buf.clear();
+                buf.push_str(p);
+                buf.push('.');
+                buf.push_str(name);
+                for b in self.broken_sources {
+                    if self.broken_matches_qualified(b, &buf, true, broken_ctx_mod) {
+                        broken_recovery.insert(b.warning.clone());
+                        if broken_recovery_qualified.is_none() {
+                            broken_recovery_qualified = Some(buf.clone());
+                        }
+                    }
+                }
+            }
+            if !broken_recovery.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken_recovery.into_iter().collect(),
+                    qualified: broken_recovery_qualified,
+                };
+            }
+            let mut broken_simple = BTreeSet::new();
+            let mut broken_simple_qualified = None;
+            for b in self.broken_sources {
+                if b.simple_names.contains(name) {
+                    broken_simple.insert(b.warning.clone());
+                    if broken_simple_qualified.is_none() {
+                        broken_simple_qualified = Some(if b.package.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{}.{name}", b.package)
+                        });
+                    }
+                }
+            }
+            if !broken_simple.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken_simple.into_iter().collect(),
+                    qualified: broken_simple_qualified,
+                };
+            }
         }
         let Some(indices) = self.by_simple.get(name) else {
             return ResolveOutcome::Missing;
@@ -309,19 +974,98 @@ impl<'a> ClassIndex<'a> {
             .collect();
         if candidates.len() > 1 {
             ResolveOutcome::Ambiguous(candidates)
-        } else if let Some(c) = candidates.first().and_then(|w| self.get_qualified(w)) {
-            ResolveOutcome::Found(c)
+        } else if let Some(c) = candidates
+            .first()
+            .and_then(|w| self.get_qualified_for_with_request_mod(w, ctx, req_mod))
+        {
+            self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
         } else {
             ResolveOutcome::Missing
         }
     }
+}
 
-    pub(crate) fn resolve_quiet(&self, name: &str, ctx: &Class) -> Option<&'a Class> {
-        match self.resolve(name, ctx, false) {
-            ResolveOutcome::Found(c) => Some(c),
-            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => None,
-        }
-    }
+pub(crate) fn path_in_dir(path: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || path == dir
+        || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+pub(crate) fn is_implicit_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "char"
+            | "Character"
+            | "Char"
+            | "CharSequence"
+            | "int"
+            | "Integer"
+            | "Int"
+            | "short"
+            | "Short"
+            | "byte"
+            | "Byte"
+            | "long"
+            | "Long"
+            | "BigInteger"
+            | "float"
+            | "Float"
+            | "double"
+            | "Double"
+            | "BigDecimal"
+            | "Number"
+            | "boolean"
+            | "Boolean"
+            | "Object"
+            | "Any"
+            | "void"
+            | "Void"
+            | "Unit"
+            | "?"
+            | "Throwable"
+            | "Exception"
+            | "RuntimeException"
+            | "Error"
+            | "Enum"
+            | "Class"
+            | "Comparable"
+            | "Iterable"
+            | "AutoCloseable"
+            | "Cloneable"
+            | "Serializable"
+            | "List"
+            | "Set"
+            | "Collection"
+            | "ArrayList"
+            | "LinkedList"
+            | "Array"
+            | "Sequence"
+            | "MutableList"
+            | "MutableSet"
+            | "Map"
+            | "HashMap"
+            | "LinkedHashMap"
+            | "TreeMap"
+            | "SortedMap"
+            | "AbstractMap"
+            | "ConcurrentHashMap"
+            | "MutableMap"
+            | "Optional"
+            | "UUID"
+            | "MultipartFile"
+            | "File"
+            | "InputStream"
+            | "ResponseEntity"
+            | "HttpEntity"
+            | "Mono"
+            | "Flux"
+            | "CompletionStage"
+            | "CompletableFuture"
+            | "DeferredResult"
+            | "Callable"
+            | "Pair"
+    ) || temporal_format(name).is_some()
 }
 
 pub struct Schemas<'a> {
@@ -339,12 +1083,22 @@ pub struct Schemas<'a> {
     types: BTreeMap<String, Type>,
     project: crate::project::ProjectContext,
     pub(crate) index: ClassIndex<'a>,
+    rule_warnings: &'a [crate::rules::RuleWarning],
+    request_module_stack: Vec<String>,
 }
 impl<'a> Schemas<'a> {
     pub fn new(classes: &'a [Class]) -> Self {
         Self::with_project(classes, &crate::project::ProjectContext::default())
     }
     pub fn with_project(classes: &'a [Class], project: &crate::project::ProjectContext) -> Self {
+        Self::with_diagnostics(classes, project, &[], &[])
+    }
+    pub fn with_diagnostics(
+        classes: &'a [Class],
+        project: &crate::project::ProjectContext,
+        broken_sources: &'a [source::BrokenSource],
+        rule_warnings: &'a [crate::rules::RuleWarning],
+    ) -> Self {
         Self {
             classes,
             components: BTreeMap::new(),
@@ -359,13 +1113,52 @@ impl<'a> Schemas<'a> {
             op_touched: BTreeSet::new(),
             types: BTreeMap::new(),
             project: project.clone(),
-            index: ClassIndex::new(classes),
+            index: ClassIndex::with_broken_and_deps(
+                classes,
+                broken_sources,
+                project.module_deps.clone(),
+            ),
+            rule_warnings,
+            request_module_stack: Vec::new(),
+        }
+    }
+    fn effective_request_module<'b>(&'b self, ctx: &'b Class) -> Option<&'b str> {
+        if !ctx.is_external {
+            Some(source_module_path(&ctx.path))
+        } else {
+            self.request_module_stack.last().map(String::as_str)
+        }
+    }
+    fn warn_model_rules(&mut self, class: &Class) {
+        if class.is_external || class.path.is_empty() {
+            return;
+        }
+        let msgs: Vec<String> = self
+            .rule_warnings
+            .iter()
+            .filter(|rw| {
+                !rw.dir.is_empty()
+                    && !rw.message.contains("class.prefix.path")
+                    && path_in_dir(&class.path, &rw.dir)
+            })
+            .map(|rw| rw.message.clone())
+            .collect();
+        for msg in msgs {
+            self.warn(msg);
         }
     }
     pub fn begin_operation(&mut self) {
         self.op_warnings.clear();
         self.op_notices.clear();
         self.op_touched.clear();
+        self.request_module_stack.clear();
+    }
+    pub fn begin_operation_for(&mut self, controller: &Class) {
+        self.begin_operation();
+        if !controller.is_external {
+            self.request_module_stack
+                .push(source_module_path(&controller.path).to_string());
+        }
     }
     pub fn warn(&mut self, msg: String) {
         self.warnings.insert(msg.clone());
@@ -390,7 +1183,11 @@ impl<'a> Schemas<'a> {
         }
     }
     pub fn resolve(&mut self, name: &str, ctx: &Class) -> Option<&'a Class> {
-        match self.index.resolve(name, ctx, true) {
+        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
+        match self
+            .index
+            .resolve_with_request_mod(name, ctx, true, req_mod.as_deref())
+        {
             ResolveOutcome::Found(c) => Some(c),
             ResolveOutcome::Ambiguous(candidates) => {
                 self.warn(format!(
@@ -400,15 +1197,72 @@ impl<'a> Schemas<'a> {
                 ));
                 None
             }
+            ResolveOutcome::Broken { warnings, .. } => {
+                for w in warnings {
+                    self.warn(w);
+                }
+                None
+            }
             ResolveOutcome::Missing => None,
         }
     }
+    pub(crate) fn resolve_type(&mut self, ty: &Type, ctx: &Class) -> Option<&'a Class> {
+        if ty.is_type_var {
+            return None;
+        }
+        match &ty.origin {
+            TypeOrigin::Workspace(module) => self.index.get_qualified_in_module(&ty.name, module),
+            TypeOrigin::External(_) => self
+                .index
+                .by_qualified
+                .get(&ty.name)?
+                .iter()
+                .map(|&idx| &self.classes[idx])
+                .find(|c| c.is_external),
+            TypeOrigin::Unbound => self.resolve(&ty.name, ctx),
+        }
+    }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
+        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
+        let (name, origin) = if ty.is_type_var || ty.origin != TypeOrigin::Unbound {
+            (ty.name.clone(), ty.origin.clone())
+        } else {
+            match self
+                .index
+                .resolve_with_request_mod(&ty.name, ctx, true, req_mod.as_deref())
+            {
+                ResolveOutcome::Found(c) => {
+                    (c.qualified(), TypeOrigin::resolved(c, req_mod.as_deref()))
+                }
+                ResolveOutcome::Ambiguous(candidates) => {
+                    self.warn(format!(
+                        "类型 {} 存在歧义（{}）：{}，未选择任一模型",
+                        ty.name,
+                        ctx.path,
+                        candidates.into_iter().collect::<Vec<_>>().join("、")
+                    ));
+                    (Self::external_name(&ty.name, ctx), TypeOrigin::Unbound)
+                }
+                ResolveOutcome::Broken {
+                    warnings,
+                    qualified,
+                } => {
+                    for w in warnings {
+                        self.warn(w);
+                    }
+                    (
+                        qualified.unwrap_or_else(|| Self::external_name(&ty.name, ctx)),
+                        TypeOrigin::Unbound,
+                    )
+                }
+                ResolveOutcome::Missing => {
+                    (Self::external_name(&ty.name, ctx), TypeOrigin::Unbound)
+                }
+            }
+        };
         Type {
-            name: self
-                .resolve(&ty.name, ctx)
-                .map(Class::qualified)
-                .unwrap_or_else(|| Self::external_name(&ty.name, ctx)),
+            name,
+            origin,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         }
@@ -498,6 +1352,14 @@ impl<'a> Schemas<'a> {
             item.array -= 1;
             return json!({"type":"array","items":self.schema(&item,ctx)});
         }
+        if ty.is_type_var {
+            let signature = ty.signature();
+            self.warn(format!(
+                "无法解析类型 {signature}（{}），未推测字段",
+                ctx.path
+            ));
+            return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
+        }
         let simple = ty.simple();
         let first = ty
             .args
@@ -529,7 +1391,7 @@ impl<'a> Schemas<'a> {
                 | "JsonElement"
         ) {
             let external = self
-                .resolve(&ty.name, ctx)
+                .resolve_type(ty, ctx)
                 .map(Class::qualified)
                 .unwrap_or_else(|| Self::external_name(&ty.name, ctx));
             match external.as_str() {
@@ -544,7 +1406,7 @@ impl<'a> Schemas<'a> {
                 | "org.springframework.http.codec.multipart.Part"
                 | "jakarta.servlet.http.Part"
                 | "javax.servlet.http.Part" => {
-                    if self.resolve(&ty.name, ctx).is_none() {
+                    if self.resolve_type(ty, ctx).is_none() {
                         return json!({"type":"string","format":"binary"});
                     }
                 }
@@ -616,7 +1478,7 @@ impl<'a> Schemas<'a> {
         if (ty.name == "Map.Entry"
             || ty.name == "java.util.Map.Entry"
             || (simple == "Entry" && Self::external_name(&ty.name, ctx) == "java.util.Map.Entry"))
-            && self.resolve(&ty.name, ctx).is_none()
+            && self.resolve_type(ty, ctx).is_none()
         {
             return json!({
                 "type": "object",
@@ -660,7 +1522,7 @@ impl<'a> Schemas<'a> {
             }
             _ => (),
         }
-        let class = self.resolve(&ty.name, ctx);
+        let class = self.resolve_type(ty, ctx);
         let name = class
             .map(Class::qualified)
             .unwrap_or_else(|| Self::external_name(&ty.name, ctx));
@@ -686,12 +1548,18 @@ impl<'a> Schemas<'a> {
             ));
             return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
         };
+        let req_mod = match &ty.origin {
+            TypeOrigin::External(module) => Some(module.clone()),
+            _ => self.effective_request_module(ctx).map(str::to_owned),
+        };
         let resolved = Type {
             name,
+            origin: TypeOrigin::resolved(class, req_mod.as_deref()),
+            is_type_var: false,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         };
-        let signature = resolved.signature();
+        let signature = resolved.cache_signature();
         // 完整签名只作内部标识；导出时统一映射为可读模型名。
         let key = component_key(&signature);
         self.types.insert(key.clone(), resolved.clone());
@@ -699,6 +1567,12 @@ impl<'a> Schemas<'a> {
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            if let Some(rm) = req_mod {
+                self.request_module_stack.push(rm);
+            } else {
+                self.request_module_stack.push(String::new());
+            }
+            self.warn_model_rules(class);
             let bindings: BTreeMap<_, _> = class
                 .generics
                 .iter()
@@ -749,6 +1623,7 @@ impl<'a> Schemas<'a> {
                 shape["title"] = json!(title);
             }
             self.components.insert(key.clone(), shape);
+            self.request_module_stack.pop();
             self.active_stack.pop();
             self.active.remove(&key);
         }
@@ -1008,12 +1883,15 @@ impl<'a> Schemas<'a> {
     fn hutool_tree(&mut self, ty: &Type, ctx: &Class) -> Value {
         let mut resolved = self.canonical(ty, ctx);
         resolved.name = "cn.hutool.core.lang.tree.Tree".into();
-        let key = component_key(&resolved.signature());
+        let key = component_key(&resolved.cache_signature());
         self.types.insert(key.clone(), resolved.clone());
         self.op_touched.insert(key.clone());
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            for w in self.project.broken_tree_warnings.clone() {
+                self.warn(w);
+            }
             let id = resolved
                 .args
                 .first()
@@ -1053,8 +1931,9 @@ impl<'a> Schemas<'a> {
         if !seen.insert(class.qualified()) {
             return;
         }
+        self.warn_model_rules(class);
         for base in &class.bases {
-            let ty = Type::parse(base).substitute(bindings);
+            let ty = Type::parse(base).substitute_in_scope(bindings, class, &self.index);
             if matches!(
                 ty.simple(),
                 "Serializable"
@@ -1084,7 +1963,7 @@ impl<'a> Schemas<'a> {
                     .unwrap_or_else(|| Type::parse("Object"));
                 *additional = Some(self.schema(&value, class));
                 self.notice(format!("{} 继承 Map，动态字段按 additionalProperties 保留，声明中未确定的键不会推测（{}）", class.name, class.path));
-            } else if let Some(parent) = self.resolve(&ty.name, class) {
+            } else if let Some(parent) = self.resolve_type(&ty, class) {
                 let canonical = self.canonical(&ty, class);
                 let b = parent
                     .generics
@@ -1092,7 +1971,17 @@ impl<'a> Schemas<'a> {
                     .cloned()
                     .zip(canonical.args)
                     .collect();
+                let pushed = if !class.is_external && parent.is_external {
+                    self.request_module_stack
+                        .push(source_module_path(&class.path).to_string());
+                    true
+                } else {
+                    false
+                };
                 self.fields(parent, &b, props, required, additional, seen);
+                if pushed {
+                    self.request_module_stack.pop();
+                }
             } else {
                 self.warn(format!("无法解析父类型 {base}（{}）", class.path));
             }
@@ -1131,7 +2020,7 @@ impl<'a> Schemas<'a> {
             if ignored_props.contains(&f.name) || ignored_props.contains(&name) {
                 continue;
             }
-            let ty = Type::parse(&f.ty).substitute(bindings);
+            let ty = Type::parse(&f.ty).substitute_in_scope(bindings, class, &self.index);
             let base = self.schema(&ty, class);
             let mut schema = if base.get("$ref").is_some() {
                 json!({"allOf":[base]})
@@ -1162,17 +2051,25 @@ impl<'a> Schemas<'a> {
             declared
                 .entry(model_name(&Type::parse(&class.qualified())))
                 .or_default()
-                .insert(class.qualified());
+                .insert(class_cache_id(class));
         }
         let mut counts = BTreeMap::<String, usize>::new();
         for ty in self.types.values() {
             *counts.entry(model_name(ty)).or_default() += 1;
         }
         let mut used: BTreeSet<String> = counts.keys().chain(declared.keys()).cloned().collect();
+        // 引用方仅用于隔离缓存，单一外部模型仍保留原有导出名称。
+        fn declaration_id(ty: &Type) -> String {
+            if matches!(ty.origin, TypeOrigin::External(_)) {
+                ty.signature()
+            } else {
+                ty.cache_signature()
+            }
+        }
         fn ambiguous(ty: &Type, declared: &BTreeMap<String, BTreeSet<String>>) -> bool {
             declared
                 .get(&model_name(ty))
-                .is_some_and(|types| types.iter().any(|name| name != &ty.signature()))
+                .is_some_and(|types| types.iter().any(|name| name != &declaration_id(ty)))
                 || ty.args.iter().any(|arg| ambiguous(arg, declared))
         }
         self.types
@@ -1181,10 +2078,13 @@ impl<'a> Schemas<'a> {
                 let base = model_name(ty);
                 let own_class = declared
                     .get(&base)
-                    .is_some_and(|types| types.len() == 1 && types.contains(&ty.signature()));
-                let collision = (counts[&base] > 1 && !own_class) || ambiguous(ty, &declared);
+                    .is_some_and(|types| types.len() == 1 && types.contains(&declaration_id(ty)));
+                let collision = (counts[&base] > 1
+                    && (!own_class || matches!(ty.origin, TypeOrigin::External(_))))
+                    || ambiguous(ty, &declared);
                 let name = if collision {
-                    let mut candidate = format!("{base}_{:016x}", signature_hash(&ty.signature()));
+                    let mut candidate =
+                        format!("{base}_{:016x}", signature_hash(&ty.cache_signature()));
                     while used.contains(&candidate) {
                         candidate.push('_');
                     }

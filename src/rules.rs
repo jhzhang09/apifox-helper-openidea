@@ -1,6 +1,12 @@
 //! 兼容可安全解释的旧插件规则；脚本规则不在 WASM 中执行。
 use crate::source::{Class, has};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleWarning {
+    pub dir: String,
+    pub message: String,
+}
+
 #[derive(Debug, Default)]
 pub struct RuleOutcome {
     pub warnings: Vec<String>,
