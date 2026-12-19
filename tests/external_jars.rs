@@ -2427,3 +2427,58 @@ class DynOut {
     assert_eq!(schemas["V1Dto"]["properties"]["id"]["type"], "string");
     assert_eq!(schemas["V2Dto"]["properties"]["extra"]["type"], "string");
 }
+
+#[test]
+fn gradle_test_coordinates_do_not_override_production_jar() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "storage",
+        "fs.read:/mock-gradle",
+        "fs.write:/mock-gradle",
+    ]);
+    h.add_file(
+        "build.gradle.kts",
+        r#"
+        val models = "com.acme:models:1.0"
+        dependencies {
+            testImplementation("com.acme:models:2.0")
+            constraints { implementation("com.acme:models:2.0") }
+            implementation(models)
+        }"#,
+    );
+    for (version, field) in [("1.0", "production"), ("2.0", "testOnly")] {
+        let bytes = build_simple_classfile(
+            "com/acme/User",
+            "java/lang/Object",
+            &[],
+            0x0021,
+            None,
+            &[(field, "Ljava/lang/String;", None, None)],
+            &[],
+        );
+        write_external_bytes(
+            &h,
+            &format!("/mock-gradle/com.acme/models/{version}/abc/models-{version}.jar"),
+            &build_zip(&[("com/acme/User.class", &bytes, false)]),
+        );
+    }
+    let proj = h.invocation().project().unwrap();
+    let mut classes = source::parse(
+        "src/main/java/api/C.java",
+        "package api;\nimport com.acme.User;\n@RestController public class C { @GetMapping(\"/user\") public User get() {return null;} }",
+    );
+    let result = resolve_external_classes_with_roots(
+        &proj,
+        &proj.root().unwrap(),
+        &classes,
+        &Scope::default(),
+        &["/mock-gradle"],
+    );
+    classes.extend(result.classes);
+    let export = openapi::generate(&classes, &Scope::default(), "API");
+    let fields = &export.document["components"]["schemas"]["User"]["properties"];
+    assert!(
+        fields.get("production").is_some() && fields.get("testOnly").is_none(),
+        "{fields}"
+    );
+}

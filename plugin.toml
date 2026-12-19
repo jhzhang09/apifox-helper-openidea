@@ -1,11 +1,11 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.24"
+version = "0.1.25"
 description = "从 Java/Kotlin Spring、JAX-RS 源码生成 OpenAPI，预览嵌套响应模型，同步到 Apifox 并调试 HTTP 接口。"
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
-change-notes = "修复在拉取 Apifox 模块列表期间切换项目或服务器时未丢弃旧目标延迟响应的问题（回应社区注册表 PR #769 审核意见）；并包含 v0.1.23 的多模块 Apifox 模块映射、路径前缀、静态 class.prefix.path 及分批上传能力。"
+change-notes = "无关源码未完成时仍可扫描和同步其他接口。修复多模块同名类型、外部模型重复和诊断跳转，改进时间类型、Gradle 依赖及多模块同路径接口识别。"
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.9"

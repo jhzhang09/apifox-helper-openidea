@@ -1177,9 +1177,13 @@ fn bound_type_with_broken(
                 TypeOrigin::Unbound,
             )
         }
-        ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {
+        ResolveOutcome::Ambiguous(candidates) => {
+            broken_warnings.insert(crate::schema::ambiguous_type_warning(
+                &ty.name, ctx, candidates,
+            ));
             (Schemas::external_name(&ty.name, ctx), TypeOrigin::Unbound)
         }
+        ResolveOutcome::Missing => (Schemas::external_name(&ty.name, ctx), TypeOrigin::Unbound),
     };
     Type {
         name,
@@ -1262,7 +1266,14 @@ fn collect_ancestors_with_broken<'a>(
                 ResolveOutcome::Broken { warnings, .. } => {
                     broken_warnings.extend(warnings);
                 }
-                ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
+                ResolveOutcome::Ambiguous(candidates) => {
+                    broken_warnings.insert(crate::schema::ambiguous_type_warning(
+                        parent_name,
+                        curr,
+                        candidates,
+                    ));
+                }
+                ResolveOutcome::Missing => {}
             }
         }
     }

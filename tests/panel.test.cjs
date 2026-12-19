@@ -2123,3 +2123,24 @@ test("请求期间切换项目或服务器时丢弃旧目标的延迟模块查�
   assert.doesNotMatch(p.$("status").textContent, /旧项目报错/);
   p.window.close();
 });
+
+test("诊断跳转保留路径内的中英文括号和嵌套目录", () => {
+  const p = panel();
+  const e = treeExport();
+  const files = ["tools（旧（1））/src/Bad.java", "api(v2)/src/旧(备份)/C.kt"];
+  e.warnings = [
+    `源码语法未完成：第 1 行 { 未闭合（${files[0]}），请完成源码编辑后重新扫描`,
+    `未找到类型 BrokenDto(${files[1]})`,
+  ];
+  p.reply({ op: "scan", export: e });
+  const links = [
+    ...p.$("diagnostic-list").querySelectorAll(".diagnostic-link"),
+  ];
+  assert.deepEqual(
+    links.map((link) => link.textContent),
+    files,
+  );
+  links[0].click();
+  assert.deepEqual(p.sent.at(-1), { op: "navigate", file: files[0] });
+  p.dom.window.close();
+});

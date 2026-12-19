@@ -502,13 +502,15 @@ fn collect_type_candidates<'a>(
     }
 }
 
+type PomDependency = (String, String, Option<String>, Option<String>);
+
 #[derive(Clone, Debug, Default)]
 struct PomData {
     self_coord: Option<(String, String)>,
     parent: Option<(String, String, String)>,
     properties: BTreeMap<String, String>,
-    managed_deps: Vec<(String, String, Option<String>, Option<String>)>,
-    deps: Vec<(String, String, Option<String>)>,
+    managed_deps: Vec<PomDependency>,
+    deps: Vec<PomDependency>,
 }
 
 #[derive(Default)]
@@ -578,8 +580,20 @@ fn interpolate_props(raw: &str, props: &BTreeMap<String, String>) -> String {
     cur
 }
 
+fn remove_pom_blocks(xml: &mut String, block: &str) {
+    let open = format!("<{block}>");
+    let close = format!("</{block}>");
+    while let Some(s) = xml.find(&open) {
+        if let Some(rel_e) = xml[s..].find(&close) {
+            xml.replace_range(s..s + rel_e + close.len(), "");
+        } else {
+            break;
+        }
+    }
+}
+
 fn parse_pom(xml: &str) -> PomData {
-    let cleaned = strip_xml_comments(xml);
+    let mut cleaned = strip_xml_comments(xml);
     let mut data = PomData::default();
     if let Some(parent_xml) = extract_tag(&cleaned, "parent")
         && let (Some(g), Some(a), Some(v)) = (
@@ -593,25 +607,19 @@ fn parse_pom(xml: &str) -> PomData {
             .entry("project.parent.version".into())
             .or_insert_with(|| v.to_string());
     }
+    // 构建插件和报告插件的依赖不在业务源码的编译类路径上。
+    for block in ["build", "reporting"] {
+        remove_pom_blocks(&mut cleaned, block);
+    }
     let mut top_only = cleaned.clone();
     for block in [
         "parent",
         "dependencies",
         "dependencyManagement",
-        "build",
-        "reporting",
         "profiles",
         "properties",
     ] {
-        let open = format!("<{block}>");
-        let close = format!("</{block}>");
-        while let Some(s) = top_only.find(&open) {
-            if let Some(rel_e) = top_only[s..].find(&close) {
-                top_only = format!("{}{}", &top_only[..s], &top_only[s + rel_e + close.len()..]);
-            } else {
-                break;
-            }
-        }
+        remove_pom_blocks(&mut top_only, block);
     }
     if let Some(ver) = extract_tag(&top_only, "version")
         && !ver.contains('<')
@@ -703,7 +711,13 @@ fn parse_pom(xml: &str) -> PomData {
                 extract_tag(dep_xml, "artifactId"),
             ) {
                 let v = extract_tag(dep_xml, "version").map(str::to_string);
-                data.deps.push((g.to_string(), a.to_string(), v));
+                if extract_tag(dep_xml, "type") == Some("test-jar")
+                    || extract_tag(dep_xml, "classifier") == Some("tests")
+                {
+                    continue;
+                }
+                let scope = extract_tag(dep_xml, "scope").map(str::to_owned);
+                data.deps.push((g.to_string(), a.to_string(), v, scope));
             }
         }
     }
@@ -862,9 +876,31 @@ fn expand_bom_managed(
 }
 
 struct EffectivePom {
+    managed_scopes: HashMap<(String, String), String>,
     props: BTreeMap<String, String>,
     effective_managed: HashMap<(String, String), String>,
     own_managed: HashMap<(String, String), String>,
+}
+
+impl EffectivePom {
+    // 先解析覆盖后的属性和依赖管理，项目图与 JAR 查找使用相同的作用域。
+    fn compile_coord(&self, dep: &PomDependency) -> Option<(String, String)> {
+        let (g, a, _, scope) = dep;
+        let coord = (
+            interpolate_props(g, &self.props),
+            interpolate_props(a, &self.props),
+        );
+        let scope = scope.as_ref().or_else(|| self.managed_scopes.get(&coord));
+        if let Some(scope) = scope
+            && matches!(
+                interpolate_props(scope, &self.props).as_str(),
+                "test" | "runtime" | "import"
+            )
+        {
+            return None;
+        }
+        Some(coord)
+    }
 }
 
 fn resolve_effective_pom(
@@ -880,6 +916,7 @@ fn resolve_effective_pom(
         }
     }
 
+    let mut managed_scopes = HashMap::new();
     let mut effective_managed: HashMap<(String, String), String> = HashMap::new();
     let mut parent_snapshot: HashMap<(String, String), String> = HashMap::new();
     let mut visited_boms = HashSet::new();
@@ -936,6 +973,9 @@ fn resolve_effective_pom(
             }
             let g_res = interpolate_props(mg, &step_props);
             let a_res = interpolate_props(ma, &step_props);
+            if let Some(scope) = ms {
+                managed_scopes.insert((g_res.clone(), a_res.clone()), scope.clone());
+            }
             let Some(mv) = mv else {
                 continue;
             };
@@ -953,6 +993,7 @@ fn resolve_effective_pom(
         .collect();
 
     EffectivePom {
+        managed_scopes,
         props: effective_props,
         effective_managed,
         own_managed,
@@ -1045,10 +1086,12 @@ pub fn collect_workspace_module_deps(
         let from_mod = &pom_modules[idx];
         let (chain, eff, _) = &resolved_poms[idx];
         for pom in chain {
-            for (g, a, v) in &pom.deps {
-                let g_res = interpolate_props(g, &eff.props);
-                let a_res = interpolate_props(a, &eff.props);
-                let dep_ver = v
+            for dep in &pom.deps {
+                let Some((g_res, a_res)) = eff.compile_coord(dep) else {
+                    continue;
+                };
+                let dep_ver = dep
+                    .2
                     .as_deref()
                     .map(|raw| interpolate_props(raw, &eff.props))
                     .filter(|s| !s.is_empty() && !s.contains("${"))
@@ -1131,7 +1174,7 @@ pub fn collect_workspace_module_deps(
                 .unwrap_or("")
                 .to_string();
             known_gradle_modules.insert(module_path.clone());
-            gradle_builds.push((module_path, strip_gradle_comments(&text)));
+            gradle_builds.push((module_path, gradle_compile_script(&text, |_| {})));
         }
     }
     for (from_mod, cleaned) in &gradle_builds {
@@ -1621,7 +1664,7 @@ fn collect_gradle_script_deps(
     let bytes = cleaned.as_bytes();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
-    'scan: while i < bytes.len() {
+    while i < bytes.len() {
         if let Some(q) = quote {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 let ch = cleaned[i + 1..].chars().next().unwrap();
@@ -1655,17 +1698,6 @@ fn collect_gradle_script_deps(
                 continue;
             }
             break;
-        }
-        for skip_kw in ["buildscript", "plugins"] {
-            if cleaned[i..].starts_with(skip_kw) && is_ident_boundary(bytes, i, i + skip_kw.len()) {
-                let after = cleaned[i + skip_kw.len()..].trim_start();
-                if let Some(after_brace) = after.strip_prefix('{')
-                    && let Some((_, tail)) = read_balanced_group(after_brace, b'{', b'}')
-                {
-                    i = bytes.len() - tail.len();
-                    continue 'scan;
-                }
-            }
         }
         if cleaned[i..].starts_with("dependencies")
             && is_ident_boundary(bytes, i, i + "dependencies".len())
@@ -1930,24 +1962,6 @@ fn collect_gradle_deps_block(
             quote = Some(bytes[i]);
             i += 1;
             continue;
-        }
-        // 约束只限制版本，不会把目标项目加入类路径。
-        if let Some(after) = deps_body[i..].strip_prefix("constraints")
-            && is_ident_boundary(bytes, i, i + "constraints".len())
-        {
-            let after = after.trim_start();
-            let group = if let Some(body) = after.strip_prefix('{') {
-                read_balanced_group(body, b'{', b'}')
-            } else {
-                after
-                    .strip_prefix(".add")
-                    .and_then(|s| s.trim_start().strip_prefix('('))
-                    .and_then(|args| read_balanced_group(args, b'(', b')'))
-            };
-            if let Some((_, tail)) = group {
-                i = bytes.len() - tail.len();
-                continue;
-            }
         }
         if bytes[i] == b'{' {
             if let Some((body, tail)) = read_balanced_group(&deps_body[i + 1..], b'{', b'}') {
@@ -2238,22 +2252,24 @@ fn collect_project_deps(
             &mut repo_cache,
             &mut out.loaded_parent_poms,
         );
-        let eff = resolve_effective_pom(
+        let mut eff = resolve_effective_pom(
             &chain,
             repo_roots,
             &mut repo_cache,
             &mut out.loaded_parent_poms,
         );
-        for (coord, ver) in eff.effective_managed {
+        for (coord, ver) in eff.effective_managed.drain() {
             out.preferred_versions.entry(coord).or_insert(ver);
         }
-        for (coord, ver) in eff.own_managed {
+        for (coord, ver) in eff.own_managed.drain() {
             out.preferred_versions.insert(coord, ver);
         }
-        for (g, a, v) in &poms[idx].data.deps {
-            let g_res = interpolate_props(g, &eff.props);
-            let a_res = interpolate_props(a, &eff.props);
-            let v_res = v
+        for dep in &poms[idx].data.deps {
+            let Some((g_res, a_res)) = eff.compile_coord(dep) else {
+                continue;
+            };
+            let v_res = dep
+                .2
                 .as_deref()
                 .map(|raw| interpolate_props(raw, &eff.props))
                 .filter(|s| !s.contains("${") && !s.is_empty())
@@ -2574,12 +2590,227 @@ fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out:
     push_declared_dep(out, g, a, ver);
 }
 
-fn extract_gradle_coordinates(text: &str, out: &mut ProjectDeps) {
-    for literal in scan_gradle_string_literals(text) {
-        if let Some((g, a, v)) = parse_gradle_coordinate(&literal) {
-            push_declared_dep(out, g, a, v);
+fn gradle_identifier(s: &str) -> (&str, &str) {
+    let end = s
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(s.len());
+    s.split_at(end)
+}
+
+// 只识别生产编译配置。测试、运行时、注解处理器和未知配置不能决定生产 DTO 的来源。
+fn gradle_compile_configuration(name: &str) -> bool {
+    matches!(
+        name,
+        "api"
+            | "implementation"
+            | "compileOnly"
+            | "compileOnlyApi"
+            | "compile"
+            | "providedCompile"
+            | "debugImplementation"
+            | "releaseImplementation"
+            | "debugApi"
+            | "releaseApi"
+            | "debugCompileOnly"
+            | "releaseCompileOnly"
+            | "commonMainImplementation"
+            | "commonMainApi"
+            | "jvmMainImplementation"
+            | "jvmMainApi"
+    )
+}
+
+fn gradle_compile_argument<'a>(word: &str, args: &'a str) -> Option<&'a str> {
+    if word == "add" {
+        let (config, rest) = read_quoted_literal(args)?;
+        if gradle_compile_configuration(&config) {
+            return rest.trim_start().strip_prefix(',');
         }
+        return None;
     }
+    gradle_compile_configuration(word).then_some(args)
+}
+
+// Kotlin 调用由括号限定，Groovy 省略括号时以语句结束符为界。
+fn gradle_arguments(rest: &str) -> Option<(&str, &str)> {
+    if let Some(args) = rest.trim_start().strip_prefix('(') {
+        return read_balanced_group(args, b'(', b')');
+    }
+    let mut tail = rest.trim_start_matches([' ', '\t']);
+    let start = tail;
+    while let Some(ch) = tail.chars().next() {
+        tail = match ch {
+            '\n' | '\r' | ';' | '{' | '}' => break,
+            '(' => read_balanced_group(&tail[1..], b'(', b')')?.1,
+            '"' | '\'' => read_quoted_literal(tail)?.1,
+            _ => &tail[ch.len_utf8()..],
+        };
+    }
+    Some((&start[..start.len() - tail.len()], tail))
+}
+
+/// 工作区模块和外部坐标共用同一个配置筛选入口。保留项目作用域、条件及花括号，
+/// 只把实际传给生产配置的参数交给后续解析。变量声明本身不会建立依赖。
+fn gradle_compile_script(text: &str, mut coordinate: impl FnMut(&str)) -> String {
+    let cleaned = strip_gradle_comments(text);
+    let mut rest = cleaned.as_str();
+    let mut out = String::with_capacity(rest.len());
+    let mut bindings = Vec::<(usize, &str, &str)>::new();
+    let mut depth = 0usize;
+    let mut deps_depth = None;
+    // 块内调用、Kotlin 引号配置与块外 dependencies.add 共用配置筛选和变量绑定。
+    let mut emit = |out: &mut String, bindings: &[(usize, &str, &str)], word: &str, args: &str| {
+        let Some(args) = gradle_compile_argument(word, args) else {
+            return;
+        };
+        let args = args.trim();
+        let value = bindings
+            .iter()
+            .rev()
+            .find(|b| b.1 == args)
+            .map_or(args, |b| b.2);
+        coordinate(value);
+        if !value.starts_with(['"', '\'']) {
+            out.push(' ');
+            out.push_str(value);
+            out.push(' ');
+        }
+    };
+    while let Some(ch) = rest.chars().next() {
+        let input = rest;
+        rest = &rest[ch.len_utf8()..];
+        match ch {
+            '"' | '\'' => {
+                let Some((config, tail)) = read_quoted_literal(input) else {
+                    break;
+                };
+                if deps_depth.is_some()
+                    && tail.trim_start().starts_with('(')
+                    && let Some((args, next)) = gradle_arguments(tail)
+                {
+                    emit(&mut out, &bindings, &config, args);
+                    rest = next;
+                    continue;
+                }
+                rest = tail;
+            }
+            '{' => depth += 1,
+            '}' => {
+                if deps_depth == Some(depth) {
+                    deps_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                while bindings.last().is_some_and(|b| b.0 > depth) {
+                    bindings.pop();
+                }
+            }
+            _ if ch.is_ascii_alphabetic() || ch == '_' => {
+                let (word, after) = gradle_identifier(input);
+                rest = after;
+                if matches!(word, "buildscript" | "plugins")
+                    && let Some(body) = after.trim_start().strip_prefix('{')
+                {
+                    let Some((_, tail)) = read_balanced_group(body, b'{', b'}') else {
+                        break;
+                    };
+                    rest = tail;
+                    out.push(' ');
+                    continue;
+                }
+                if word == "dependencies"
+                    && let Some(call) = after.trim_start().strip_prefix('.')
+                    && let (method, tail) = gradle_identifier(call.trim_start())
+                    && (method == "add" || gradle_compile_configuration(method))
+                    && let Some((args, next)) = gradle_arguments(tail)
+                {
+                    let standalone = deps_depth.is_none();
+                    if standalone {
+                        out.push_str(" dependencies {");
+                    }
+                    emit(&mut out, &bindings, method, args);
+                    if standalone {
+                        out.push_str("} ");
+                    }
+                    rest = next;
+                    continue;
+                }
+                if word == "dependencies"
+                    && deps_depth.is_none()
+                    && after.trim_start().starts_with('{')
+                {
+                    deps_depth = Some(depth + 1);
+                } else if matches!(word, "val" | "var" | "def") {
+                    let (name, rhs) = gradle_identifier(after.trim_start());
+                    let rhs = rhs.trim_start();
+                    let rhs = if let Some(typed) = rhs.strip_prefix(':') {
+                        gradle_identifier(typed.trim_start()).1.trim_start()
+                    } else {
+                        rhs
+                    };
+                    if !name.is_empty()
+                        && let Some(rhs) = rhs.strip_prefix('=')
+                        && let Some((value, tail)) = gradle_arguments(rhs.trim_start())
+                    {
+                        let value = value.trim();
+                        // 仅替换可静态识别的简单赋值；同名局部声明遮蔽外层。
+                        let value = if value
+                            .strip_prefix("project")
+                            .is_some_and(|s| s.trim_start().starts_with('('))
+                            || value.starts_with("projects.")
+                            || value.starts_with(['"', '\''])
+                        {
+                            value
+                        } else {
+                            bindings
+                                .iter()
+                                .rev()
+                                .find(|b| b.1 == value)
+                                .map_or("", |b| b.2)
+                        };
+                        bindings.push((depth, name, value));
+                        rest = tail;
+                        out.push(' ');
+                        continue;
+                    }
+                } else if deps_depth.is_some() {
+                    if word == "if"
+                        && let Some(cond) = after.trim_start().strip_prefix('(')
+                        && let Some((_, tail)) = read_balanced_group(cond, b'(', b')')
+                    {
+                        rest = tail;
+                    } else if word == "constraints"
+                        && let Some(body) = after.trim_start().strip_prefix('{')
+                    {
+                        let Some((_, tail)) = read_balanced_group(body, b'{', b'}') else {
+                            break;
+                        };
+                        rest = tail;
+                        continue;
+                    } else if word != "else" {
+                        let Some((args, tail)) = gradle_arguments(after) else {
+                            break;
+                        };
+                        rest = tail;
+                        emit(&mut out, &bindings, word, args);
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push_str(&input[..input.len() - rest.len()]);
+    }
+    out
+}
+
+fn extract_gradle_coordinates(text: &str, out: &mut ProjectDeps) {
+    gradle_compile_script(text, |args| {
+        for literal in scan_gradle_string_literals(args) {
+            if let Some((g, a, v)) = parse_gradle_coordinate(&literal) {
+                push_declared_dep(out, g, a, v);
+            }
+        }
+    });
 }
 
 fn read_repo_pom(
@@ -3501,4 +3732,78 @@ fn resolve_via_mvn_javap(
         pending = collect_missing_fqns(all_classes, scope, attempted_fqns).all;
     }
     Ok(javap_resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_gradle_call_forms_keep_coordinates_and_workspace_edges() {
+        let declarations = [
+            r#"dependencies.add("implementation", ARG)"#,
+            r#"dependencies { "implementation"(ARG) }"#,
+            r#"dependencies { releaseImplementation(ARG) }"#,
+            r#"dependencies { debugImplementation(ARG) }"#,
+            r#"dependencies { implementation(ARG) }"#,
+            r#"dependencies { add("api", ARG) }"#,
+            r#"dependencies { jvmMainImplementation(ARG) }"#,
+        ];
+        for form in declarations {
+            let mut deps = ProjectDeps::default();
+            extract_gradle_coordinates(
+                &form.replace("ARG", r#""com.example:models:1.0""#),
+                &mut deps,
+            );
+            assert_eq!(
+                deps.declared_deps,
+                [("com.example".into(), "models".into(), Some("1.0".into()))],
+                "{form}"
+            );
+            let h = openidea_plugin::mock::MockHost::install();
+            h.add_file(
+                "app/build.gradle.kts",
+                &form.replace("ARG", r#"project(":models")"#),
+            );
+            let proj = h.invocation().project().unwrap();
+            let graph = collect_workspace_module_deps(&proj, &proj.root().unwrap(), None).unwrap();
+            assert_eq!(
+                graph.get("app"),
+                Some(&BTreeSet::from(["models".into()])),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_production_gradle_call_forms_stay_excluded() {
+        let script = r#"
+            dependencies.add("testImplementation", ARG)
+            dependencies {
+                "testImplementation"(ARG)
+                debugAndroidTestImplementation(ARG)
+                testReleaseImplementation(ARG)
+                constraints.add("implementation", ARG)
+                testFixturesApi(ARG)
+                runtimeOnly(ARG)
+            }
+        "#;
+        let mut deps = ProjectDeps::default();
+        extract_gradle_coordinates(
+            &script.replace("ARG", r#""com.example:models:1.0""#),
+            &mut deps,
+        );
+        assert!(deps.declared_deps.is_empty());
+        let h = openidea_plugin::mock::MockHost::install();
+        h.add_file(
+            "app/build.gradle.kts",
+            &script.replace("ARG", r#"project(":models")"#),
+        );
+        let proj = h.invocation().project().unwrap();
+        assert!(
+            collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

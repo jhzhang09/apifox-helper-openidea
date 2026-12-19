@@ -1359,21 +1359,47 @@
         if (state.snapshotError)
           status("扫描快照未恢复：" + state.snapshotError, true);
       }
+      function diagnosticPath(msg) {
+        if (msg.startsWith("源码语法未完成：")) {
+          const suffix = "），请完成源码编辑后重新扫描";
+          const start = msg.indexOf("（");
+          if (start >= 0 && msg.endsWith(suffix))
+            return [start, msg.length - suffix.length];
+        }
+        for (const [open, close] of [
+          ["（", "）"],
+          ["(", ")"],
+        ]) {
+          let start = 0,
+            depth = 0;
+          for (let i = 0; i < msg.length; i++) {
+            if (msg[i] === open) {
+              if (depth === 0) start = i;
+              depth++;
+            } else if (msg[i] === close && depth > 0) {
+              depth--;
+              if (
+                depth === 0 &&
+                /\.(?:java|kt|yml|yaml|properties)$/.test(
+                  msg.slice(start + 1, i),
+                )
+              )
+                return [start, i];
+            }
+          }
+        }
+        return null;
+      }
       function diagnosticItem(msg, cls) {
         const li = text("li", "", cls);
-        const match =
-          msg.match(
-            /^(.*?)（([^（）]+\.(?:java|kt|yml|yaml|properties))）(.*)$/,
-          ) ||
-          msg.match(/^(.*?)\(([^()]+\.(?:java|kt|yml|yaml|properties))\)(.*)$/);
+        const match = diagnosticPath(msg);
         if (!match) {
           li.textContent = msg;
           return li;
         }
-        const [, before, file, after] = match;
-        const open = msg.includes(`（${file}）`) ? "（" : "(";
-        const close = open === "（" ? "）" : ")";
-        li.append((before || "") + open);
+        const [start, end] = match;
+        const file = msg.slice(start + 1, end);
+        li.append(msg.slice(0, start + 1));
         const link = text("span", file, "diagnostic-link");
         link.tabIndex = 0;
         link.setAttribute("role", "button");
@@ -1388,7 +1414,7 @@
             trigger();
           }
         };
-        li.append(link, close + (after || ""));
+        li.append(link, msg.slice(end));
         return li;
       }
       function isUnresolvedWarning(msg) {

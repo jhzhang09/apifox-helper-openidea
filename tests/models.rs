@@ -2402,3 +2402,91 @@ class DateTime { private long epoch; }
         json!({"type": "string", "format": "date-time"})
     );
 }
+
+#[test]
+fn shared_external_graph_keeps_readable_names_and_recursive_refs() {
+    let mut classes = source::parse(
+        "external/common/Envelope.java",
+        r#"package common;
+        public class Envelope<T> { public T data; public Envelope<T> next; }
+        class Item { public String code; }"#,
+    );
+    for c in &mut classes {
+        c.is_external = true;
+    }
+    for m in ["b", "c"] {
+        classes.extend(source::parse(&format!("{m}/src/main/java/api/C.java"),&format!(
+            "package api;\n@RestController public class C {{ @GetMapping(\"/{m}\") public common.Envelope<common.Item> get() {{ return null; }} }}"
+        )));
+    }
+    for _ in 0..2 {
+        let ex = generate(&classes, &Scope::default(), "API");
+        assert!(ex.warnings.is_empty(), "{:?}", ex.warnings);
+        let schemas = &ex.document["components"]["schemas"];
+        assert_eq!(schemas.as_object().unwrap().len(), 2, "{schemas}");
+        let envelope = "#/components/schemas/EnvelopeItem";
+        assert_eq!(
+            schemas["EnvelopeItem"]["properties"]["next"]["allOf"][0]["$ref"],
+            envelope
+        );
+        assert_eq!(
+            schemas["EnvelopeItem"]["properties"]["data"]["allOf"][0]["$ref"],
+            "#/components/schemas/Item"
+        );
+        for ep in &ex.endpoints {
+            let filtered = apifox_helper_openidea::plugin::filter_export(
+                ex.clone(),
+                &[ep.operation["operationId"].as_str().unwrap().into()],
+            )
+            .unwrap();
+            assert_eq!(filtered.document["components"]["schemas"], *schemas);
+            assert_eq!(
+                ep.operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+                envelope
+            );
+        }
+        classes.reverse();
+    }
+}
+
+#[test]
+fn shared_external_wrappers_split_when_nested_bindings_differ() {
+    let mut classes = source::parse(
+        "external/common/Response.java",
+        r#"package common;
+        public class Response { public Envelope payload; }
+        class Envelope { public dto.User user; public Response parent; }"#,
+    );
+    for c in &mut classes {
+        c.is_external = true;
+    }
+    for module in ["left", "right"] {
+        classes.extend(source::parse(
+            &format!("{module}/src/main/java/dto/User.java"),
+            &format!("package dto;\npublic class User {{ public String {module}; }}"),
+        ));
+        classes.extend(source::parse(&format!("{module}/src/main/java/api/C.java"),&format!(
+            "package api;\n@RestController public class C {{ @GetMapping(\"/{module}\") public common.Response get() {{ return null; }} }}"
+        )));
+    }
+    for _ in 0..2 {
+        let ex = generate(&classes, &Scope::default(), "API");
+        assert!(ex.warnings.is_empty(), "{:?}", ex.warnings);
+        assert_eq!(ex.endpoints.len(), 2);
+        for ep in &ex.endpoints {
+            let schema = &ep.operation["responses"]["200"]["content"]["application/json"]["schema"];
+            let response = follow(&ex.document, schema);
+            let payload = follow(&ex.document, &response["properties"]["payload"]);
+            assert_eq!(
+                follow(&ex.document, &payload["properties"]["parent"]),
+                response
+            );
+            let user = follow(&ex.document, &payload["properties"]["user"]);
+            assert_eq!(
+                user["properties"],
+                json!({(ep.module_path.clone()):{"type":"string"}})
+            );
+        }
+        classes.reverse();
+    }
+}

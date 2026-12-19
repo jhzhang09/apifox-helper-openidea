@@ -526,9 +526,15 @@ fn load_project_sources(
                 .is_some_and(|prev| prev != module)
         })
     {
-        settings.set_module_deps(crate::external::collect_workspace_module_deps(
-            project, root, task,
-        )?);
+        let mut deps = crate::external::collect_workspace_module_deps(project, root, task)?;
+        // 空集合表示已检查该模块，但没有可确认的生产依赖。未扫描构建文件的轻量入口仍可区分。
+        for class in &classes {
+            let module = crate::schema::source_module_path(&class.path);
+            if !deps.contains_key(module) {
+                deps.insert(module.to_owned(), BTreeSet::new());
+            }
+        }
+        settings.set_module_deps(deps);
     }
     Ok(ProjectSources {
         classes,
@@ -905,9 +911,9 @@ fn scan_with_task(
             .map(|ep| ep.module_path.as_str())
             .collect();
         for msg in warnings {
-            if warning_applies_to_scope_or_selection(
+            if warning_applies_to_selection(
                 &msg,
-                &scope,
+                Some(&scope),
                 &selected_files,
                 &selected_controller_files,
                 &selected_modules,
@@ -2294,6 +2300,7 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
             !scoped_warnings.contains(msg)
                 && warning_applies_to_selection(
                     msg,
+                    None,
                     &selected_files,
                     &selected_controller_files,
                     &selected_modules,
@@ -2322,29 +2329,41 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
 }
 
 fn warning_file(msg: &str) -> Option<&str> {
+    // 语法告警中的文件名可含任意括号，路径边界由固定文案确定。
+    if let Some(details) = msg.strip_prefix("源码语法未完成：")
+        && let Some((_, path)) = details.split_once('（')
+        && let Some(path) = path.strip_suffix("），请完成源码编辑后重新扫描")
+    {
+        return Some(path);
+    }
+    // 其他诊断可能先给出路由、再给出多个文件。只检查完整的最外层括号。
     for (open, close) in [('（', '）'), ('(', ')')] {
-        let mut rest = msg;
-        while let Some(start) = rest.find(open) {
-            let after = &rest[start + open.len_utf8()..];
-            let Some(end) = after.find(close) else {
-                break;
-            };
-            let candidate = &after[..end];
-            if [".java", ".kt", ".yml", ".yaml", ".properties"]
-                .iter()
-                .any(|ext| candidate.ends_with(ext))
-            {
-                return Some(candidate);
+        let mut start = 0;
+        let mut depth = 0;
+        for (i, ch) in msg.char_indices() {
+            if ch == open {
+                if depth == 0 {
+                    start = i + ch.len_utf8();
+                }
+                depth += 1;
+            } else if ch == close && depth > 0 {
+                depth -= 1;
+                if depth == 0
+                    && [".java", ".kt", ".yml", ".yaml", ".properties"]
+                        .iter()
+                        .any(|ext| msg[start..i].ends_with(ext))
+                {
+                    return Some(&msg[start..i]);
+                }
             }
-            rest = &after[end + close.len_utf8()..];
         }
     }
     None
 }
 
 fn warning_rule_module(msg: &str) -> Option<&str> {
-    let prefix = msg.split_once('：')?.0;
-    prefix.strip_suffix("/.apifox-helper.properties")
+    msg.split_once("/.apifox-helper.properties：")
+        .map(|(dir, _)| dir)
 }
 
 fn rule_dir_applies_to_selection(
@@ -2369,13 +2388,11 @@ fn rule_dir_applies_to_selection(
 
 fn warning_applies_to_selection(
     msg: &str,
+    scope: Option<&Scope>,
     selected_files: &std::collections::BTreeSet<&str>,
     selected_controller_files: &std::collections::BTreeSet<&str>,
     selected_modules: &std::collections::BTreeSet<&str>,
 ) -> bool {
-    if let Some(file) = warning_file(msg) {
-        return selected_files.contains(file);
-    }
     if let Some(dir) = warning_rule_module(msg) {
         return rule_dir_applies_to_selection(
             dir,
@@ -2383,31 +2400,11 @@ fn warning_applies_to_selection(
             selected_controller_files,
             selected_modules,
             msg.contains("class.prefix.path"),
-        );
+        ) || scope.is_some_and(|s| s.matches_rule_dir(dir));
     }
-    true
-}
-
-fn warning_applies_to_scope_or_selection(
-    msg: &str,
-    scope: &Scope,
-    selected_files: &std::collections::BTreeSet<&str>,
-    selected_controller_files: &std::collections::BTreeSet<&str>,
-    selected_modules: &std::collections::BTreeSet<&str>,
-) -> bool {
-    if let Some(file) = warning_file(msg) {
-        return selected_files.contains(file) || scope.matches_path(file);
-    }
-    if let Some(dir) = warning_rule_module(msg) {
-        return rule_dir_applies_to_selection(
-            dir,
-            selected_files,
-            selected_controller_files,
-            selected_modules,
-            msg.contains("class.prefix.path"),
-        ) || scope.matches_rule_dir(dir);
-    }
-    true
+    warning_file(msg).is_none_or(|file| {
+        selected_files.contains(file) || scope.is_some_and(|s| s.matches_path(file))
+    })
 }
 register_plugin!(ApifoxHelper, views, endpoints, providers);
 
@@ -5253,6 +5250,10 @@ public class SubController extends Base<String> {
             "<project><parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>module-c</artifactId><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>module-b</artifactId><version>1.0.0</version></dependency></dependencies></project>\n",
         );
         h.add_file(
+            "module-a/build.gradle.kts",
+            r#"dependencies { testImplementation(project(":module-b")) }"#,
+        );
+        h.add_file(
             "module-d/build.gradle.kts",
             "dependencies {\n    implementation(project(\":module-b\"))\n}\n",
         );
@@ -6148,5 +6149,164 @@ subprojects {
         let example = schema_example(&export.document, schema);
         assert!(example.get("zOnly").is_some(), "{example}");
         assert_eq!(export.rule_prefixes[""], "/v1");
+    }
+
+    #[test]
+    fn production_dependencies_ignore_test_scopes_and_resolve_aliases() {
+        for (file, script) in [
+            (
+                "build.gradle.kts",
+                r#"val models = project(":a")
+                dependencies {
+                    val source: Project = project(":z")
+                    val models = source
+                    implementation(models)
+                }
+                dependencies { testImplementation(models) }"#,
+            ),
+            (
+                "build.gradle.kts",
+                r#"val models = project(":z")
+                dependencies {
+                    testImplementation(project(":a"))
+                    implementation(models)
+                    add("androidTestImplementation", projects.a)
+                    runtimeOnly(project(":a"))
+                }"#,
+            ),
+            (
+                "build.gradle",
+                r#"def models = project(path: ':z')
+                dependencies {
+                    integrationTestImplementation project(':a')
+                    add 'api', models
+                    testFixturesApi projects.a
+                    annotationProcessor project(':a')
+                }"#,
+            ),
+            (
+                "build.gradle.kts",
+                r#"dependencies {
+                val models = projects.z
+                val unused = project(":a")
+                add("compileOnly", models)
+                testCompileOnly(project(":a"))
+            }"#,
+            ),
+        ] {
+            let h = openidea_plugin::mock::MockHost::install();
+            h.add_file("settings.gradle", "include ':app', ':a', ':z'");
+            h.add_file(&format!("app/{file}"), script);
+            h.add_file("app/src/main/java/api/C.java","package api;\n@RestController public class C { @GetMapping(\"/user\") public dto.UserDto get() { return null; } }");
+            for (m, field) in [("a", "testOnly"), ("z", "production")] {
+                h.add_file(
+                    &format!("{m}/src/main/java/dto/UserDto.java"),
+                    &format!("package dto;\npublic class UserDto {{ public String {field}; }}"),
+                );
+            }
+            let inv = h.invocation();
+            let proj = project(&inv).unwrap();
+            let deps =
+                crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                    .unwrap();
+            assert_eq!(
+                deps.get("app"),
+                Some(&BTreeSet::from(["z".into()])),
+                "{script}"
+            );
+            let ex = scan(&inv, "project").unwrap();
+            let ep = &ex.endpoints[0];
+            let schema = &ep.operation["responses"]["200"]["content"]["application/json"]["schema"];
+            assert_eq!(
+                schema_example(&ex.document, schema),
+                json!({"production":""})
+            );
+            assert!(ex.warnings.is_empty(), "{:?}", ex.warnings);
+        }
+    }
+
+    #[test]
+    fn production_dependencies_exclude_maven_test_and_plugin_classpaths() {
+        let h = openidea_plugin::mock::MockHost::install();
+        for m in [
+            "testlib",
+            "pluginlib",
+            "providedlib",
+            "managedlib",
+            "runtime",
+            "tests",
+        ] {
+            h.add_file(&format!("{m}/pom.xml"), &format!("<project><groupId>demo</groupId><artifactId>{m}</artifactId><version>1</version></project>"));
+        }
+        h.add_file("app/pom.xml", r#"<project><groupId>demo</groupId><artifactId>app</artifactId><version>1</version>
+          <properties><nonprod>test</nonprod></properties>
+          <dependencyManagement><dependencies>
+            <dependency><groupId>demo</groupId><artifactId>managedlib</artifactId><version>1</version><scope>${nonprod}</scope></dependency>
+          </dependencies></dependencyManagement>
+          <dependencies>
+            <dependency><groupId>demo</groupId><artifactId>managedlib</artifactId></dependency>
+            <dependency><groupId>demo</groupId><artifactId>runtime</artifactId><version>1</version><scope>runtime</scope></dependency>
+            <dependency><groupId>demo</groupId><artifactId>tests</artifactId><version>1</version><type>test-jar</type></dependency>
+            <dependency><groupId>demo</groupId><artifactId>testlib</artifactId><version>1</version><scope>test</scope></dependency>
+            <dependency><groupId>demo</groupId><artifactId>providedlib</artifactId><version>1</version><scope>provided</scope></dependency>
+          </dependencies>
+          <build><plugins><plugin><dependencies>
+            <dependency><groupId>demo</groupId><artifactId>pluginlib</artifactId><version>1</version></dependency>
+          </dependencies></plugin></plugins></build>
+        </project>"#);
+        let proj = project(&h.invocation()).unwrap();
+        let deps =
+            crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap();
+        assert_eq!(deps["app"], BTreeSet::from(["providedlib".into()]));
+    }
+
+    #[test]
+    fn diagnostic_paths_preserve_nested_delimiters_and_selected_dependencies() {
+        let h = openidea_plugin::mock::MockHost::install();
+        let inv = h.invocation();
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let ctrl = "package api;\n@RestController public class C {\n@GetMapping(\"/ok\") public String ok() { return null; }\n}";
+        let path = "app/src/main/java/api/C.java";
+        h.add_file(path, ctrl);
+        let dir = "tools（旧（1））：v2(backup)";
+        let broken = format!("{dir}/src/main/java/dto/Bad.java");
+        h.add_file(&broken, "package dto; public class Bad {");
+        h.add_file(
+            &format!("{dir}/.apifox-helper.properties"),
+            "class.prefix.path=groovy:bad",
+        );
+        h.add_file(&format!("{dir}/src/main/java/api/Other.java"),"package api;\n@RestController class Other { @GetMapping(UNKNOWN) public String bad() { return null; } }");
+        let ex = scan(&inv, "project").unwrap();
+        assert!(ex.warnings.iter().any(|w| w.contains(&broken)));
+        let id = ex.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(ex, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&inv, &filtered).unwrap();
+        h.select_paths(&[path]);
+        assert!(scan(&inv, "selection").unwrap().warnings.is_empty());
+        h.open_editor(path, "java", ctrl, &[(2, 3, 2, 3)]);
+        assert!(scan(&h.invocation(), "method").unwrap().warnings.is_empty());
+        h.add_file("app/src/main/java/api/D.java","package api;\n@RestController class D { @GetMapping(\"/bad\") public dto.Bad bad() { return null; } }");
+        let ex = scan(&h.invocation(), "project").unwrap();
+        let ep = ex.endpoints.iter().find(|ep| ep.path == "/bad").unwrap();
+        let filtered = filter_export(
+            ex.clone(),
+            &[ep.operation["operationId"].as_str().unwrap().into()],
+        )
+        .unwrap();
+        assert!(filtered.warnings.iter().any(|w| w.contains(&broken)));
+        assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
     }
 }

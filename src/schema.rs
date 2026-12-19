@@ -256,6 +256,18 @@ pub(crate) enum ResolveOutcome<'a> {
     Missing,
 }
 
+pub(crate) fn ambiguous_type_warning(
+    name: &str,
+    ctx: &Class,
+    candidates: BTreeSet<String>,
+) -> String {
+    format!(
+        "类型 {name} 存在歧义（{}）：{}，未选择任一模型",
+        ctx.path,
+        candidates.into_iter().collect::<Vec<_>>().join("、")
+    )
+}
+
 pub(crate) fn source_module_path(path: &str) -> &str {
     path.rsplit_once("/src/").map_or("", |(prefix, _)| prefix)
 }
@@ -555,29 +567,37 @@ impl<'a> ClassIndex<'a> {
         ctx: &Class,
         req_mod: Option<&str>,
     ) -> ResolveOutcome<'a> {
-        if c.is_external {
-            let qualified = c.qualified();
-            let warnings =
-                self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
-            if !warnings.is_empty() {
-                return ResolveOutcome::Broken {
-                    warnings,
-                    qualified: Some(qualified),
-                };
-            }
-        } else {
-            let c_mod = source_module_path(&c.path);
-            let effective_mod = self.effective_request_module(ctx, req_mod);
-            if effective_mod.is_some_and(|m| m != c_mod) {
-                let qualified = c.qualified();
-                let warnings =
-                    self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
-                if !warnings.is_empty() {
-                    return ResolveOutcome::Broken {
-                        warnings,
-                        qualified: Some(qualified),
-                    };
-                }
+        let request = self.effective_request_module(ctx, req_mod);
+        let owner = source_module_path(&c.path);
+        if !c.is_external && request.is_none_or(|m| m == owner) {
+            return ResolveOutcome::Found(c);
+        }
+        let qualified = c.qualified();
+        let warnings =
+            self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
+        if !warnings.is_empty() {
+            return ResolveOutcome::Broken {
+                warnings,
+                qualified: Some(qualified),
+            };
+        }
+        // 已检查依赖后，同优先级仍有多个模块提供同名类型时，不能靠文件顺序决定上传字段。
+        if !c.is_external
+            && let Some(deps) = request.and_then(|m| self.module_deps.get(m))
+            && let Some(indices) = self.by_qualified.get(&qualified)
+            && indices.len() > 1
+        {
+            let candidates: BTreeSet<_> = indices
+                .iter()
+                .map(|&idx| &self.classes[idx])
+                .filter(|other| {
+                    !other.is_external
+                        && deps.contains(source_module_path(&other.path)) == deps.contains(owner)
+                })
+                .map(|other| other.path.clone())
+                .collect();
+            if candidates.len() > 1 {
+                return ResolveOutcome::Ambiguous(candidates);
             }
         }
         ResolveOutcome::Found(c)
@@ -1190,11 +1210,7 @@ impl<'a> Schemas<'a> {
         {
             ResolveOutcome::Found(c) => Some(c),
             ResolveOutcome::Ambiguous(candidates) => {
-                self.warn(format!(
-                    "类型 {name} 存在歧义（{}）：{}，未选择任一模型",
-                    ctx.path,
-                    candidates.into_iter().collect::<Vec<_>>().join("、")
-                ));
+                self.warn(ambiguous_type_warning(name, ctx, candidates));
                 None
             }
             ResolveOutcome::Broken { warnings, .. } => {
@@ -1235,12 +1251,7 @@ impl<'a> Schemas<'a> {
                     (c.qualified(), TypeOrigin::resolved(c, req_mod.as_deref()))
                 }
                 ResolveOutcome::Ambiguous(candidates) => {
-                    self.warn(format!(
-                        "类型 {} 存在歧义（{}）：{}，未选择任一模型",
-                        ty.name,
-                        ctx.path,
-                        candidates.into_iter().collect::<Vec<_>>().join("、")
-                    ));
+                    self.warn(ambiguous_type_warning(&ty.name, ctx, candidates));
                     (Self::external_name(&ty.name, ctx), TypeOrigin::Unbound)
                 }
                 ResolveOutcome::Broken {
@@ -2044,6 +2055,69 @@ impl<'a> Schemas<'a> {
         seen.remove(&class.qualified());
     }
 
+    /// 同一外部类型按请求模块分别解析。导出时先假定同源类型可共享，再按
+    /// 结构、诊断及引用目标逐轮拆分。分组只分不合，循环引用也能收敛。
+    fn export_representatives(&self) -> BTreeMap<String, String> {
+        fn clear_request_module(ty: &mut Type) {
+            if let TypeOrigin::External(module) = &mut ty.origin {
+                module.clear();
+            }
+            for arg in &mut ty.args {
+                clear_request_module(arg);
+            }
+        }
+        let mut groups = BTreeMap::<String, Vec<&String>>::new();
+        for (key, ty) in &self.types {
+            let mut source = ty.clone();
+            clear_request_module(&mut source);
+            groups
+                .entry(source.cache_signature())
+                .or_default()
+                .push(key);
+        }
+        let mut candidates: Vec<_> = groups.into_values().filter(|g| g.len() > 1).collect();
+        let mut representatives = BTreeMap::new();
+        for group in &candidates {
+            for &key in group {
+                representatives.insert(key.clone(), group[0].clone());
+            }
+        }
+        while !candidates.is_empty() {
+            let mut next = Vec::new();
+            let mut changed = false;
+            for group in candidates {
+                let mut partitions = HashMap::<_, Vec<&String>>::new();
+                for key in group {
+                    let mut shape = self.components[key].clone();
+                    rename_refs(&mut shape, &representatives);
+                    partitions
+                        .entry((
+                            shape,
+                            self.component_warnings.get(key),
+                            self.component_notices.get(key),
+                        ))
+                        .or_default()
+                        .push(key);
+                }
+                changed |= partitions.len() > 1;
+                for partition in partitions.into_values() {
+                    for &key in &partition {
+                        representatives.insert(key.clone(), partition[0].clone());
+                    }
+                    if partition.len() > 1 {
+                        next.push(partition);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            candidates = next;
+        }
+        representatives.retain(|key, representative| key != representative);
+        representatives
+    }
+
     /// 导出名使用简单类名和泛型参数；冲突类型仍保持独立，不能覆盖同名 DTO。
     pub fn export_names(&self) -> BTreeMap<String, String> {
         let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2053,8 +2127,13 @@ impl<'a> Schemas<'a> {
                 .or_default()
                 .insert(class_cache_id(class));
         }
+        let aliases = self.export_representatives();
+        let unique = self
+            .types
+            .iter()
+            .filter(|(key, _)| !aliases.contains_key(*key));
         let mut counts = BTreeMap::<String, usize>::new();
-        for ty in self.types.values() {
+        for (_, ty) in unique.clone() {
             *counts.entry(model_name(ty)).or_default() += 1;
         }
         let mut used: BTreeSet<String> = counts.keys().chain(declared.keys()).cloned().collect();
@@ -2072,8 +2151,7 @@ impl<'a> Schemas<'a> {
                 .is_some_and(|types| types.iter().any(|name| name != &declaration_id(ty)))
                 || ty.args.iter().any(|arg| ambiguous(arg, declared))
         }
-        self.types
-            .iter()
+        let mut names: BTreeMap<_, _> = unique
             .map(|(key, ty)| {
                 let base = model_name(ty);
                 let own_class = declared
@@ -2095,7 +2173,11 @@ impl<'a> Schemas<'a> {
                 };
                 (key.clone(), name)
             })
-            .collect()
+            .collect();
+        for (alias, key) in aliases {
+            names.insert(alias, names[&key].clone());
+        }
+        names
     }
 }
 

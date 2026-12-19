@@ -347,3 +347,71 @@ fn configure_same_project_preserves_associations_and_cancel_does_not_save() {
         initial
     );
 }
+
+#[test]
+fn unresolved_or_conflicting_production_modules_do_not_choose_by_scan_order() {
+    let h = MockHost::install();
+    h.add_file("settings.gradle", "include ':app', ':a', ':z'");
+    h.add_file("app/src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/user\") public dto.User get() { return null; } }");
+    for module in ["a", "z"] {
+        h.add_file(
+            &format!("{module}/src/main/java/dto/User.java"),
+            &format!("package dto;\npublic class User {{ public String {module}; }}"),
+        );
+    }
+    for deps in [
+        "implementation(dynamicModel); testImplementation(project(\":a\"))",
+        "api(project(\":a\")); implementation(project(\":z\"))",
+    ] {
+        h.add_file(
+            "app/build.gradle.kts",
+            &format!("dependencies {{ {deps} }}"),
+        );
+        let ex = scan(&h.invocation(), "project").unwrap();
+        let id = ex.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let selected = apifox_helper_openidea::plugin::filter_export(ex, &[id]).unwrap();
+        assert!(
+            selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("歧义") && w.contains("a/src/") && w.contains("z/src/")),
+            "{deps}: {:?}",
+            selected.warnings
+        );
+        assert!(
+            selected.document["components"]["schemas"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn ambiguous_parent_module_blocks_child_upload_without_losing_own_route() {
+    let h = MockHost::install();
+    h.add_file(
+        "app/build.gradle",
+        "dependencies { implementation project(':a'); api project(':b') }",
+    );
+    for m in ["a", "b"] {
+        h.add_file(
+            &format!("{m}/src/main/java/api/Base.java"),
+            "package api; public class Base {}",
+        );
+    }
+    h.add_file("app/src/main/java/api/C.java","package api;\n@RestController public class C extends Base { @GetMapping(\"/own\") public String own() { return null; } }");
+    let ex = scan(&h.invocation(), "project").unwrap();
+    assert_eq!(ex.endpoints[0].path, "/own");
+    assert!(
+        ex.endpoints[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("Base") && w.contains("歧义")),
+        "{:?}",
+        ex.warnings
+    );
+}
