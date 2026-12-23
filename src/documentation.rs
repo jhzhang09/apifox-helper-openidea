@@ -5,6 +5,49 @@ use std::collections::BTreeMap;
 pub fn text(annotations: &[Annotation], choices: &[(&str, &str)]) -> Option<String> {
     source::annotation_text(annotations, choices)
 }
+fn annotation_bool_attr(annotation: &Annotation, key: &str) -> Option<bool> {
+    match annotation.value(key).as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+fn annotation_bool(annotations: &[Annotation], name: &str, key: &str) -> Option<bool> {
+    annotations
+        .iter()
+        .filter(|a| a.name == name)
+        .find_map(|a| annotation_bool_attr(a, key))
+}
+pub fn operation_deprecated(class: &Class, method: &Method) -> bool {
+    annotation_bool(&method.annotations, "Operation", "deprecated") == Some(true)
+        || source::has(&method.annotations, "Deprecated")
+        || source::has_tag(&method.doc, "deprecated")
+        || source::has(&class.annotations, "Deprecated")
+        || source::has_tag(&class.doc, "deprecated")
+}
+pub fn parameter_deprecated(field: &Field, method: &Method) -> bool {
+    let from_param = annotation_bool(&field.annotations, "Parameter", "deprecated").or_else(|| {
+        matching_method_parameters(field, method)
+            .into_iter()
+            .find_map(|a| annotation_bool_attr(a, "deprecated"))
+    });
+    from_param == Some(true)
+        || schema_deprecated(&field.annotations)
+        || source::has(&field.annotations, "Deprecated")
+}
+pub fn schema_deprecated(annotations: &[Annotation]) -> bool {
+    annotation_bool(annotations, "Schema", "deprecated") == Some(true)
+}
+pub fn field_deprecated(field: &Field) -> bool {
+    schema_deprecated(&field.annotations)
+        || source::has(&field.annotations, "Deprecated")
+        || source::has_tag(&field.doc, "deprecated")
+}
+pub fn model_deprecated(class: &Class) -> bool {
+    schema_deprecated(&class.annotations)
+        || source::has(&class.annotations, "Deprecated")
+        || source::has_tag(&class.doc, "deprecated")
+}
 pub fn model_description(class: &Class) -> String {
     text(
         &class.annotations,

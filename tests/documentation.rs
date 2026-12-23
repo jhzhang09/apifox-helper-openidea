@@ -307,3 +307,251 @@ fn blank_duplicate_javadoc_tags_and_field_notes_keep_valid_fallbacks() {
     assert_eq!(p["description"], "模型文档");
     assert_eq!(p["properties"]["name"]["description"], "旧字段补充说明");
 }
+
+#[test]
+fn operation_deprecated_supports_annotation_false_constant_and_nested_isolation() {
+    let r = export(
+        r#"@RestController class Api {
+ @Operation(summary="刷新锚点 GPS 坐标（已废弃）", deprecated=true)
+ @PostMapping("/deprecated-op") public void deprecatedOp(){}
+ @Operation(summary="仍在使用", deprecated=false)
+ @PostMapping("/active-op") public void activeOp(){}
+ @Operation(summary="常量标记", deprecated=FLAG)
+ @PostMapping("/const-op") public void constOp(){}
+ @Operation(summary="参数废弃", parameters={@Parameter(name="a", deprecated=true)})
+ @PostMapping("/param-only") public void paramOnly(@RequestParam String a){}
+}"#,
+    );
+    assert_eq!(op(&r, "/deprecated-op")["deprecated"], true);
+    assert!(op(&r, "/active-op").get("deprecated").is_none());
+    assert!(op(&r, "/const-op").get("deprecated").is_none());
+    let param_only = op(&r, "/param-only");
+    assert!(param_only.get("deprecated").is_none());
+    assert_eq!(param_only["parameters"][0]["deprecated"], true);
+    assert!(
+        param_only["parameters"][0]["schema"]
+            .get("deprecated")
+            .is_none()
+    );
+}
+
+#[test]
+fn bare_javadoc_deprecated_marks_targets_without_false_positives() {
+    let r = export(
+        r#"@RestController class Api {
+ /** @deprecated */
+ @PostMapping("/bare") public BareDto bare(){return null;}
+ /** @deprecated 改用 v2 */
+ @PostMapping("/with-reason") public void withReason(){}
+ /** @deprecatedNote 非废弃 */
+ @PostMapping("/note") public ActiveDto note(){return null;}
+ /** 包含 @deprecated 字样 */
+ @PostMapping("/prose") public void prose(){}
+}
+/** @deprecated */
+class BareDto {
+ /** @deprecated */
+ private String oldField;
+ /** @deprecatedNote 非废弃 */
+ private String activeField;
+}
+/** 包含 @deprecated 字样 */
+class ActiveDto {
+ private String name;
+}"#,
+    );
+    assert_eq!(op(&r, "/bare")["deprecated"], true);
+    assert_eq!(op(&r, "/with-reason")["deprecated"], true);
+    assert!(op(&r, "/note").get("deprecated").is_none());
+    assert!(op(&r, "/prose").get("deprecated").is_none());
+
+    let bare = &r.document["components"]["schemas"]["BareDto"];
+    assert_eq!(bare["deprecated"], true);
+    assert_eq!(bare["properties"]["oldField"]["deprecated"], true);
+    assert!(
+        bare["properties"]["activeField"]
+            .get("deprecated")
+            .is_none()
+    );
+
+    let active = &r.document["components"]["schemas"]["ActiveDto"];
+    assert!(active.get("deprecated").is_none());
+    assert!(active["properties"]["name"].get("deprecated").is_none());
+}
+
+#[test]
+fn controller_level_deprecated_marks_all_endpoints() {
+    let r = export(
+        r#"@Deprecated @RestController class AnnApi {
+ @PostMapping("/a") public void a(){}
+}
+/** @deprecated 整组接口已废弃 */ @RestController class DocApi {
+ @PostMapping("/b") public void b(){}
+}"#,
+    );
+    assert_eq!(op(&r, "/a")["deprecated"], true);
+    assert_eq!(op(&r, "/b")["deprecated"], true);
+}
+
+#[test]
+fn interface_operation_deprecated_is_inherited_and_can_be_overridden_false() {
+    let r = export(
+        r#"interface ApiContract {
+ @Operation(summary="接口A", deprecated=true)
+ @PostMapping("/inherit") void inherit();
+ @Operation(summary="接口B", deprecated=true)
+ @PostMapping("/override-summary") void overrideSummary();
+ @Operation(summary="接口C", deprecated=true)
+ @PostMapping("/override-false") void overrideFalse();
+}
+@RestController class ApiImpl implements ApiContract {
+ @Override public void inherit(){}
+ @Override @Operation(summary="子类标题") public void overrideSummary(){}
+ @Override @Operation(deprecated=false) public void overrideFalse(){}
+}"#,
+    );
+    assert_eq!(op(&r, "/inherit")["deprecated"], true);
+    assert_eq!(op(&r, "/override-summary")["summary"], "子类标题");
+    assert_eq!(op(&r, "/override-summary")["deprecated"], true);
+    assert!(op(&r, "/override-false").get("deprecated").is_none());
+}
+
+#[test]
+fn kotlin_controller_and_data_class_deprecated_annotations() {
+    let classes = source::parse(
+        "AnchorController.kt",
+        r#"@RestController
+class AnchorController {
+    @Operation(summary = "刷新锚点 GPS 坐标（已废弃）", deprecated = true)
+    @PostMapping("/kt-op")
+    fun refresh(): AnchorDto = AnchorDto("", "")
+
+    @Deprecated("已废弃")
+    @PostMapping("/kt-dep")
+    fun oldOp(): String = ""
+}
+data class AnchorDto(
+    @field:Schema(deprecated = true) val legacyCode: String,
+    @Deprecated("不再使用") val oldName: String
+)"#,
+    );
+    let r = generate(&classes, &Scope::default(), "Kotlin 废弃回归");
+    assert!(r.warnings.is_empty());
+    assert_eq!(op(&r, "/kt-op")["deprecated"], true);
+    assert_eq!(op(&r, "/kt-dep")["deprecated"], true);
+    let dto = &r.document["components"]["schemas"]["AnchorDto"];
+    assert_eq!(dto["properties"]["legacyCode"]["deprecated"], true);
+    assert_eq!(dto["properties"]["oldName"]["deprecated"], true);
+}
+
+#[test]
+fn parameters_form_fields_and_query_dtos_propagate_deprecated() {
+    let r = export(
+        r#"@RestController class Api {
+ @Parameters({@Parameter(name="m", deprecated=true), @Parameter(name="overrideMe", deprecated=true)})
+ @Operation(parameters={@Parameter(name="op", deprecated=true)})
+ @PostMapping("/params") public void params(
+  @Parameter(deprecated=true) @RequestParam String p,
+  @RequestParam String m,
+  @RequestParam String op,
+  @Deprecated @RequestParam String j,
+  @Parameter(deprecated=false) @RequestParam String overrideMe,
+  @RequestParam String active
+ ){}
+ @PostMapping("/form") public void form(
+  @Parameter(deprecated=true) @RequestPart String oldPart,
+  @RequestPart String activePart
+ ){}
+ @PostMapping("/query-dto") public void queryDto(
+  QueryFilter filter,
+  OldQueryFilter oldFilter
+ ){}
+}
+class QueryFilter {
+ @Schema(deprecated=true) private String legacyKey;
+ private String keyword;
+}
+@Deprecated class OldQueryFilter {
+ private String legacyFlag;
+}"#,
+    );
+    let params = op(&r, "/params")["parameters"].as_array().unwrap().clone();
+    let by_name = |name: &str| params.iter().find(|p| p["name"] == name).cloned().unwrap();
+    assert_eq!(by_name("p")["deprecated"], true);
+    assert_eq!(by_name("m")["deprecated"], true);
+    assert_eq!(by_name("op")["deprecated"], true);
+    assert_eq!(by_name("j")["deprecated"], true);
+    assert!(by_name("j")["schema"].get("deprecated").is_none());
+    assert!(by_name("overrideMe").get("deprecated").is_none());
+    assert!(by_name("active").get("deprecated").is_none());
+
+    let form_props =
+        &op(&r, "/form")["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"];
+    assert_eq!(form_props["oldPart"]["deprecated"], true);
+    assert!(form_props["activePart"].get("deprecated").is_none());
+
+    let q_params = op(&r, "/query-dto")["parameters"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let q_by_name = |name: &str| {
+        q_params
+            .iter()
+            .find(|p| p["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(q_by_name("legacyKey")["deprecated"], true);
+    assert!(q_by_name("keyword").get("deprecated").is_none());
+    assert_eq!(q_by_name("legacyFlag")["deprecated"], true);
+}
+
+#[test]
+fn models_enums_and_ref_fields_emit_deprecated() {
+    let r = export(
+        r#"@RestController class Api {
+ @PostMapping("/x") public Wrapper x(){return null;}
+}
+@Schema(deprecated=true) class Wrapper {
+ @Schema(deprecated=true) private Inner oldInner;
+ @Schema(deprecated=false) private String activeStr;
+ @Deprecated private OldEnum status;
+}
+class Inner { private String id; }
+/** @deprecated */ enum OldEnum { A, B }"#,
+    );
+    let schemas = &r.document["components"]["schemas"];
+    assert_eq!(schemas["Wrapper"]["deprecated"], true);
+    assert_eq!(
+        schemas["Wrapper"]["properties"]["oldInner"]["deprecated"],
+        true
+    );
+    assert_eq!(
+        schemas["Wrapper"]["properties"]["oldInner"]["allOf"][0]["$ref"],
+        "#/components/schemas/Inner"
+    );
+    assert!(
+        schemas["Wrapper"]["properties"]["activeStr"]
+            .get("deprecated")
+            .is_none()
+    );
+    assert_eq!(
+        schemas["Wrapper"]["properties"]["status"]["deprecated"],
+        true
+    );
+    assert_eq!(schemas["OldEnum"]["deprecated"], true);
+}
+
+#[test]
+fn conditional_route_merge_preserves_or_clears_deprecated() {
+    let r = export(
+        r#"@RestController class Api {
+ @Operation(deprecated=true) @PostMapping(value="/both", params="v=1") public void both1(){}
+ @Operation(deprecated=true) @PostMapping(value="/both", params="v=2") public void both2(){}
+ @Operation(deprecated=true) @PostMapping(value="/mixed", params="v=1") public void mixed1(){}
+ @PostMapping(value="/mixed", params="v=2") public void mixed2(){}
+}"#,
+    );
+    assert_eq!(op(&r, "/both")["deprecated"], true);
+    assert!(op(&r, "/mixed").get("deprecated").is_none());
+}

@@ -503,7 +503,7 @@ fn operation(
     let tags = crate::documentation::operation_tags(class, m);
     let description = crate::documentation::operation_description(m);
     let mut op = json!({"summary":title,"description":description,"tags":tags,"x-apifox-folder":folder,"parameters":[],"responses":{}});
-    if has(&m.annotations, "Deprecated") || source::tag(&m.doc, "deprecated").is_some() {
+    if crate::documentation::operation_deprecated(class, m) {
         op["deprecated"] = json!(true);
     }
     let mut params = Vec::new();
@@ -655,6 +655,9 @@ fn operation(
             if !desc.is_empty() {
                 schema["description"] = json!(desc);
             }
+            if crate::documentation::parameter_deprecated(p, m) {
+                schema["deprecated"] = json!(true);
+            }
             form.insert(name.clone(), schema);
             if required {
                 form_required.push(name);
@@ -672,6 +675,8 @@ fn operation(
             if let Some(shape) = reference.and_then(|r| schemas.components.get(&r)).cloned()
                 && let Some(fields) = shape["properties"].as_object()
             {
+                let dto_deprecated = crate::documentation::parameter_deprecated(p, m)
+                    || shape.get("deprecated") == Some(&json!(true));
                 for (n, s) in fields {
                     let mut param = json!({
                         "name": n,
@@ -686,14 +691,20 @@ fn operation(
                     {
                         param["description"] = json!(d);
                     }
+                    if dto_deprecated || s.get("deprecated") == Some(&json!(true)) {
+                        param["deprecated"] = json!(true);
+                    }
                     params.push(param);
                 }
                 continue;
             }
         }
-        params.push(
-            json!({"name":name,"in":loc,"required":required,"description":desc,"schema":schema}),
-        );
+        let mut param =
+            json!({"name":name,"in":loc,"required":required,"description":desc,"schema":schema});
+        if crate::documentation::parameter_deprecated(p, m) {
+            param["deprecated"] = json!(true);
+        }
+        params.push(param);
     }
     if !form.is_empty() {
         let mut schema = json!({"type":"object","properties":form});

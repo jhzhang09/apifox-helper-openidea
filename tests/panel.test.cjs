@@ -2144,3 +2144,79 @@ test("诊断跳转保留路径内的中英文括号和嵌套目录", () => {
   assert.deepEqual(p.sent.at(-1), { op: "navigate", file: files[0] });
   p.dom.window.close();
 });
+
+test("侧栏展示已废弃接口和参数标记且不重复", () => {
+  const p = panel();
+  p.reply({
+    op: "scan",
+    export: {
+      document: { components: { schemas: {} } },
+      warnings: [],
+      notices: [],
+      endpoints: [
+        {
+          method: "GET",
+          path: "/old",
+          handler: "DemoController.old",
+          file: "src/main/java/demo/DemoController.java",
+          line: 10,
+          operation: {
+            operationId: "old-op",
+            summary: "旧接口",
+            deprecated: true,
+            parameters: [
+              {
+                name: "onlyParam",
+                in: "query",
+                required: false,
+                schema: { type: "string" },
+                deprecated: true,
+              },
+              {
+                name: "bothDep",
+                in: "query",
+                required: false,
+                schema: { type: "string", deprecated: true },
+                deprecated: true,
+              },
+            ],
+            responses: { 200: { description: "成功" } },
+          },
+        },
+        {
+          method: "GET",
+          path: "/active",
+          handler: "DemoController.active",
+          file: "src/main/java/demo/DemoController.java",
+          line: 20,
+          operation: {
+            operationId: "active-op",
+            summary: "正常接口",
+            parameters: [],
+            responses: { 200: { description: "成功" } },
+          },
+        },
+      ],
+    },
+  });
+  const oldRow = p.$("list").querySelector('[data-endpoint="0"]');
+  const activeRow = p.$("list").querySelector('[data-endpoint="1"]');
+  assert.equal(oldRow.classList.contains("is-deprecated"), true);
+  assert.match(oldRow.querySelector(".endpoint-title").title, /已废弃/);
+  assert.equal(activeRow.classList.contains("is-deprecated"), false);
+
+  oldRow.querySelector(".endpoint-title").click();
+  assert.ok(
+    p.$("model").textContent.includes("该接口已标记为废弃（deprecated）"),
+  );
+  const constraints = [
+    ...p.$("model").querySelectorAll("summary .constraint"),
+  ].map((el) => el.textContent);
+  assert.deepEqual(constraints, ["deprecated", "deprecated"]);
+
+  activeRow.querySelector(".endpoint-title").click();
+  assert.ok(
+    !p.$("model").textContent.includes("该接口已标记为废弃（deprecated）"),
+  );
+  p.dom.window.close();
+});

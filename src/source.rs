@@ -1876,6 +1876,26 @@ pub fn tag(doc: &str, name: &str) -> Option<String> {
     }
     None
 }
+pub fn has_tag(doc: &str, name: &str) -> bool {
+    let expected: Vec<_> = name.split_whitespace().collect();
+    if expected.is_empty() {
+        return false;
+    }
+    doc.lines().any(|line| {
+        let Some(mut rest) = line.trim().strip_prefix('@') else {
+            return false;
+        };
+        for word in &expected {
+            rest = rest.trim_start();
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if &rest[..end] != *word {
+                return false;
+            }
+            rest = &rest[end..];
+        }
+        true
+    })
+}
 
 /// 尚未闭合的编辑缓冲区不进入模型解析，调用方可以展示具体行号。
 pub fn issues(source: &str) -> Vec<String> {

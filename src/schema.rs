@@ -1633,6 +1633,9 @@ impl<'a> Schemas<'a> {
             if let Some(title) = crate::documentation::model_title(class) {
                 shape["title"] = json!(title);
             }
+            if crate::documentation::model_deprecated(class) {
+                shape["deprecated"] = json!(true);
+            }
             self.components.insert(key.clone(), shape);
             self.request_module_stack.pop();
             self.active_stack.pop();
@@ -2039,6 +2042,9 @@ impl<'a> Schemas<'a> {
                 base
             };
             decorate(&mut schema, f);
+            if crate::documentation::field_deprecated(f) {
+                schema["deprecated"] = json!(true);
+            }
             if ["NotNull", "NotBlank", "NotEmpty"]
                 .iter()
                 .any(|a| has(&f.annotations, a))
@@ -2370,6 +2376,9 @@ pub fn decorate(schema: &mut Value, f: &Field) {
         {
             schema["writeOnly"] = json!(true);
         }
+    }
+    if crate::documentation::schema_deprecated(&f.annotations) {
+        schema["deprecated"] = json!(true);
     }
 }
 pub fn typed_value(s: &str, schema: &Value) -> Value {

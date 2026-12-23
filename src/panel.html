@@ -864,6 +864,11 @@
         color: var(--accent);
         font-size: 11px;
       }
+      .endpoint-row.is-deprecated .endpoint-title,
+      .endpoint-row.is-deprecated .route {
+        text-decoration: line-through;
+        opacity: 0.72;
+      }
     </style>
   </head>
   <body>
@@ -1981,6 +1986,10 @@
           row.style.setProperty("--tree-depth", Math.min(depth, 5));
           row.classList.toggle("is-active", activeKey === n.key);
           row.classList.toggle("has-warning", Boolean(e.warnings?.length));
+          row.classList.toggle(
+            "is-deprecated",
+            Boolean(e.operation.deprecated),
+          );
           nodeEvents(row, n);
           row.onclick = () => show(n.index);
           row.ondblclick = (e) => {
@@ -1997,7 +2006,7 @@
             e.operation.summary || e.handler,
             "endpoint-title",
           );
-          button.title = `${e.operation.summary || e.handler}\n${e.handler}${e.warnings?.length ? "\n⚠ " + e.warnings.join("\n⚠ ") : ""}`;
+          button.title = `${e.operation.summary || e.handler}${e.operation.deprecated ? "（已废弃）" : ""}\n${e.handler}${e.warnings?.length ? "\n⚠ " + e.warnings.join("\n⚠ ") : ""}`;
           button.setAttribute(
             "aria-label",
             `预览 ${e.method} ${e.path} ${e.operation.summary || e.handler}`,
@@ -2589,6 +2598,8 @@
           model.append(text("p", "错误：" + w, "error"));
         for (const n of e.notices || [])
           model.append(text("p", "提示：" + n, "hint"));
+        if (e.operation.deprecated)
+          model.append(text("p", "该接口已标记为废弃（deprecated）", "hint"));
         if (e.operation.parameters?.length) {
           model.append(text("h3", "请求参数"));
           const paramWrap = text("div", "", "model");
@@ -2601,7 +2612,11 @@
               text("span", p.in, "param-badge"),
               text("span", "  " + schemaLabel(p.schema), "type"),
             );
-            const cs = constraintsText(p.schema);
+            const cs = constraintsText(
+              p.deprecated && !p.schema?.deprecated
+                ? { ...(p.schema || {}), deprecated: true }
+                : p.schema,
+            );
             if (cs) summary.append(text("span", cs, "constraint"));
             details.append(summary);
             if (p.description) details.append(text("p", p.description, "desc"));
