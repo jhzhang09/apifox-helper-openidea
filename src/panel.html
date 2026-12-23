@@ -869,6 +869,65 @@
         text-decoration: line-through;
         opacity: 0.72;
       }
+      .config-prefs {
+        display: grid;
+        gap: 6px;
+        padding-top: 10px;
+        margin-top: 2px;
+        border-top: 1px solid var(--line);
+      }
+      .config-prefs-head {
+        font-size: 11px;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .pref-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .pref-label {
+        font-size: 12px;
+        color: var(--ink);
+      }
+      .pref-switch {
+        position: relative;
+        flex: none;
+        width: 34px;
+        height: 18px;
+        padding: 0;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        transition:
+          background 0.15s,
+          border-color 0.15s;
+      }
+      .pref-switch::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: var(--muted);
+        transition:
+          transform 0.15s,
+          background 0.15s;
+      }
+      .pref-switch[aria-checked="true"] {
+        background: var(--focus);
+        border-color: var(--focus);
+      }
+      .pref-switch[aria-checked="true"]::after {
+        transform: translateX(16px);
+        background: #fff;
+      }
+      body.detail-hidden .list {
+        max-height: none;
+      }
     </style>
   </head>
   <body>
@@ -1006,6 +1065,35 @@
           </select></label
         ><label class="config-row">文档标题<input id="title" /></label>
         <button id="save-config">保存项目配置</button>
+        <div class="config-prefs">
+          <div class="config-prefs-head">界面显示（即时生效，跨重启保留）</div>
+          <div class="pref-row">
+            <span id="pref-show-detail-label" class="pref-label"
+              >显示底部接口详情与调试面板</span
+            >
+            <button
+              id="pref-show-detail"
+              type="button"
+              role="switch"
+              aria-checked="true"
+              aria-labelledby="pref-show-detail-label"
+              class="pref-switch"
+            ></button>
+          </div>
+          <div class="pref-row">
+            <span id="pref-show-error-banner-label" class="pref-label"
+              >显示顶部错误与诊断提示栏</span
+            >
+            <button
+              id="pref-show-error-banner"
+              type="button"
+              role="switch"
+              aria-checked="true"
+              aria-labelledby="pref-show-error-banner-label"
+              class="pref-switch"
+            ></button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="bar scan-bar">
@@ -1068,101 +1156,105 @@
       <p class="hint tree-help">
         右键文件夹或接口上传、导出；双击接口跳转源码。
       </p>
-      <nav aria-label="接口详情">
-        <button data-tab="model" aria-selected="true">请求与响应</button
-        ><button data-tab="spec" aria-selected="false">OpenAPI</button
-        ><button data-tab="debug" aria-selected="false">调试</button>
-      </nav>
-      <section id="model">
-        <p class="hint">选择接口查看响应结构。循环引用保留为模型引用。</p>
-      </section>
-      <section id="spec" class="hidden">
-        <div class="spec-toolbar">
-          <button id="sync-current" type="button" class="secondary">
-            上传此接口
-          </button>
-          <button id="copy-spec" type="button" class="secondary">
-            复制 OpenAPI
-          </button>
-          <button id="copy-curl" type="button" class="secondary">
-            复制 cURL
-          </button>
-          <button id="locate-current" type="button" class="secondary">
-            定位源码
-          </button>
-        </div>
-        <pre id="json"></pre>
-        <div id="spec-schemas"></div>
-      </section>
-      <section id="debug" class="hidden">
-        <details>
-          <summary>调试设置 · 前置 URL 与默认请求头</summary>
+      <div id="detail-panel">
+        <nav aria-label="接口详情">
+          <button data-tab="model" aria-selected="true">请求与响应</button
+          ><button data-tab="spec" aria-selected="false">OpenAPI</button
+          ><button data-tab="debug" aria-selected="false">调试</button>
+        </nav>
+        <section id="model">
+          <p class="hint">选择接口查看响应结构。循环引用保留为模型引用。</p>
+        </section>
+        <section id="spec" class="hidden">
+          <div class="spec-toolbar">
+            <button id="sync-current" type="button" class="secondary">
+              上传此接口
+            </button>
+            <button id="copy-spec" type="button" class="secondary">
+              复制 OpenAPI
+            </button>
+            <button id="copy-curl" type="button" class="secondary">
+              复制 cURL
+            </button>
+            <button id="locate-current" type="button" class="secondary">
+              定位源码
+            </button>
+          </div>
+          <pre id="json"></pre>
+          <div id="spec-schemas"></div>
+        </section>
+        <section id="debug" class="hidden">
+          <details>
+            <summary>调试设置 · 前置 URL 与默认请求头</summary>
+            <div class="form">
+              <p id="debug-module" class="hint"></p>
+              <label
+                >前置 URL 来源<select id="url-mode">
+                  <option value="auto">自动识别</option>
+                  <option value="manual">手动填写</option>
+                </select></label
+              >
+              <label
+                >前置 URL<input
+                  id="base_url"
+                  placeholder="http://localhost:8080"
+              /></label>
+              <label
+                >默认请求头<textarea
+                  rows="1"
+                  title="项目默认请求头（JSON 对象）"
+                  id="global_headers"
+                  placeholder='{"Authorization":"Bearer ..."}'
+                ></textarea>
+              </label>
+              <button id="save-debug">保存调试设置</button>
+            </div>
+          </details>
           <div class="form">
-            <p id="debug-module" class="hint"></p>
+            <div class="request-line">
+              <select id="method" aria-label="HTTP 方法" title="HTTP 方法">
+                <option>GET</option>
+                <option>POST</option>
+                <option>PUT</option>
+                <option>PATCH</option>
+                <option>DELETE</option>
+                <option>HEAD</option>
+                <option>OPTIONS</option>
+              </select>
+              <input
+                id="url"
+                aria-label="请求 URL"
+                title="请求 URL"
+                placeholder="请求 URL（替换路径参数后发送）"
+              />
+            </div>
+            <div id="debug-params" class="debug-params hidden"></div>
             <label
-              >前置 URL 来源<select id="url-mode">
-                <option value="auto">自动识别</option>
-                <option value="manual">手动填写</option>
-              </select></label
-            >
-            <label
-              >前置 URL<input id="base_url" placeholder="http://localhost:8080"
-            /></label>
-            <label
-              >默认请求头<textarea
+              >请求头<textarea
+                id="headers"
                 rows="1"
-                title="项目默认请求头（JSON 对象）"
-                id="global_headers"
-                placeholder='{"Authorization":"Bearer ..."}'
-              ></textarea>
-            </label>
-            <button id="save-debug">保存调试设置</button>
-          </div>
-        </details>
-        <div class="form">
-          <div class="request-line">
-            <select id="method" aria-label="HTTP 方法" title="HTTP 方法">
-              <option>GET</option>
-              <option>POST</option>
-              <option>PUT</option>
-              <option>PATCH</option>
-              <option>DELETE</option>
-              <option>HEAD</option>
-              <option>OPTIONS</option>
-            </select>
-            <input
-              id="url"
-              aria-label="请求 URL"
-              title="请求 URL"
-              placeholder="请求 URL（替换路径参数后发送）"
-            />
-          </div>
-          <div id="debug-params" class="debug-params hidden"></div>
-          <label
-            >请求头<textarea
-              id="headers"
-              rows="1"
-              title="请求头（JSON 键值对象）"
-            >
+                title="请求头（JSON 键值对象）"
+              >
 {}</textarea></label
-          ><label>请求体<textarea id="body" rows="1"></textarea></label>
-          <div class="debug-actions">
-            <button id="send">发送请求</button>
-            <button
-              id="generate-debug"
-              type="button"
-              class="secondary"
-              title="生成 JSON 请求体，补全空的路径和查询参数；不发送请求"
-            >
-              生成测试数据
-            </button>
-            <button id="reset-debug" type="button" class="secondary">
-              重置示例
-            </button>
+            ><label>请求体<textarea id="body" rows="1"></textarea></label>
+            <div class="debug-actions">
+              <button id="send">发送请求</button>
+              <button
+                id="generate-debug"
+                type="button"
+                class="secondary"
+                title="生成 JSON 请求体，补全空的路径和查询参数；不发送请求"
+              >
+                生成测试数据
+              </button>
+              <button id="reset-debug" type="button" class="secondary">
+                重置示例
+              </button>
+            </div>
           </div>
-        </div>
-        <pre id="response">尚未发送请求</pre>
-      </section>
+          <pre id="response">尚未发送请求</pre>
+        </section>
+      </div>
     </main>
     <div
       id="context-menu"
@@ -1236,6 +1328,32 @@
         moduleListMessage = "",
         moduleDrafts = new Map(),
         lastRemoteProjectId = "";
+      let uiPrefs = { showDetailPanel: true, showErrorBanner: true };
+      let savedUiPrefs = { ...uiPrefs };
+      function normalizeUiPrefs(raw) {
+        return {
+          showDetailPanel: raw?.showDetailPanel !== false,
+          showErrorBanner: raw?.showErrorBanner !== false,
+        };
+      }
+      function applyUiPrefs(raw, persistSaved = false) {
+        uiPrefs = normalizeUiPrefs(raw);
+        if (persistSaved) savedUiPrefs = { ...uiPrefs };
+        $("pref-show-detail").setAttribute(
+          "aria-checked",
+          String(uiPrefs.showDetailPanel),
+        );
+        $("pref-show-error-banner").setAttribute(
+          "aria-checked",
+          String(uiPrefs.showErrorBanner),
+        );
+        $("detail-panel").classList.toggle("hidden", !uiPrefs.showDetailPanel);
+        document.body.classList.toggle(
+          "detail-hidden",
+          !uiPrefs.showDetailPanel,
+        );
+        diagnostics(result || {});
+      }
       const text = (tag, value, cls) => {
         const n = document.createElement(tag);
         n.textContent = value;
@@ -1294,6 +1412,11 @@
         show(index);
         if (tab && ["model", "spec", "debug"].includes(tab)) {
           document.querySelector(`[data-tab="${tab}"]`)?.click();
+          if (!uiPrefs.showDetailPanel) {
+            status(
+              "底部接口详情面板已隐藏，可在「Apifox 设置」中重新开启以查看",
+            );
+          }
         }
         const row = $("list").querySelector(`[data-endpoint="${index}"]`);
         for (
@@ -1435,7 +1558,10 @@
         const blocking = warnings.filter((w) => !isUnresolvedWarning(w));
         const unresolved = warnings.filter((w) => isUnresolvedWarning(w));
         box.open = warnings.length > 0;
-        box.classList.toggle("hidden", !warnings.length && !notices.length);
+        box.classList.toggle(
+          "hidden",
+          !uiPrefs.showErrorBanner || (!warnings.length && !notices.length),
+        );
         $("diagnostic-summary").textContent = [
           blocking.length ? `${blocking.length} 条错误（需修复后同步）` : "",
           unresolved.length
@@ -1473,6 +1599,8 @@
           "confirm-cancel",
         ])
           $(id).disabled = value || projectRoot === null;
+        for (const id of ["pref-show-detail", "pref-show-error-banner"])
+          $(id).disabled = value;
       }
       function send(v) {
         if (busy) return;
@@ -2691,6 +2819,15 @@
         field.addEventListener("input", () => (configDirty = true));
         field.addEventListener("change", () => (configDirty = true));
       }
+      function toggleUiPref(key) {
+        if (busy) return;
+        const next = { ...uiPrefs, [key]: !uiPrefs[key] };
+        applyUiPrefs(next, false);
+        send({ op: "save-ui-prefs", uiPrefs: next });
+      }
+      $("pref-show-detail").onclick = () => toggleUiPref("showDetailPanel");
+      $("pref-show-error-banner").onclick = () =>
+        toggleUiPref("showErrorBanner");
       let tokenFlags = {};
       function activeTokenTarget() {
         return $("private_api_url").value.trim() ? "private" : "public";
@@ -2778,6 +2915,7 @@
         $("private_api_url").value = v.config.private_api_url || "";
         config = v.config;
         configDirty = false;
+        if (v.uiPrefs !== undefined) applyUiPrefs(v.uiPrefs, true);
         for (const [k, val] of Object.entries(config)) {
           if ($(k) && !["base_url", "global_headers"].includes(k))
             $(k).value = val ?? "";
@@ -3593,12 +3731,15 @@
         if (v.op === "config") {
           const changed = switchProject(v.projectRoot ?? null);
           if (changed || !configDirty || v.saved === true) applyConfig(v);
+          else if (v.uiPrefs !== undefined) applyUiPrefs(v.uiPrefs, true);
           if (changed) restoreProject();
           restoreSnapshot(v);
           if (changed && v.message) status(v.message);
         } else if (v.projectRoot !== projectRoot) return;
         if (contextReply) return;
-        if (v.op === "token-updated") {
+        if (v.op === "ui-prefs") {
+          applyUiPrefs(v.uiPrefs, true);
+        } else if (v.op === "token-updated") {
           $("token-input").value = "";
           tokenFlags = {
             ...tokenFlags,
@@ -3666,6 +3807,9 @@
         } else if (v.op === "error") {
           const effectiveAction =
             action === "confirm-action" ? lastConfirmedAction : action;
+          if (action === "save-ui-prefs") {
+            applyUiPrefs(savedUiPrefs, false);
+          }
           if (action === "list-modules") {
             const stale =
               pendingModulesKey !== "" &&

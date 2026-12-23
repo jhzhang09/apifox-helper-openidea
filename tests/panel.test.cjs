@@ -2220,3 +2220,142 @@ test("侧栏展示已废弃接口和参数标记且不重复", () => {
   );
   p.dom.window.close();
 });
+
+test("界面显示开关独立持久化、不污染项目配置并保留错误警告标记", () => {
+  const p = panel();
+  const scanExport = {
+    ...exp,
+    warnings: ["无法解析类型 MissingDto（src/Api.java）"],
+    endpoints: [
+      {
+        ...exp.endpoints[0],
+        warnings: ["无法解析类型 MissingDto（src/Api.java）"],
+      },
+    ],
+  };
+  p.reply({ op: "scan", export: scanExport });
+
+  // 默认全部显示
+  assert.equal(p.$("pref-show-detail").getAttribute("aria-checked"), "true");
+  assert.equal(
+    p.$("pref-show-error-banner").getAttribute("aria-checked"),
+    "true",
+  );
+  assert.equal(p.$("detail-panel").classList.contains("hidden"), false);
+  assert.equal(
+    p.window.document.body.classList.contains("detail-hidden"),
+    false,
+  );
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), false);
+
+  // 关闭底部详情面板：隐藏 #detail-panel，释放树高度，发送 save-ui-prefs 且不置 configDirty
+  p.$("pref-show-detail").click();
+  assert.equal(p.$("pref-show-detail").getAttribute("aria-checked"), "false");
+  assert.equal(p.$("detail-panel").classList.contains("hidden"), true);
+  assert.equal(
+    p.window.document.body.classList.contains("detail-hidden"),
+    true,
+  );
+  assert.deepEqual(p.sent.at(-1), {
+    op: "save-ui-prefs",
+    uiPrefs: { showDetailPanel: false, showErrorBanner: true },
+  });
+  p.reply({
+    op: "ui-prefs",
+    uiPrefs: { showDetailPanel: false, showErrorBanner: true },
+  });
+
+  // 未污染 configDirty：远端配置刷新仍可正常回填
+  p.$("settings-toggle").click();
+  p.reply({
+    op: "config",
+    config: { project_id: "456", title: "刷新标题" },
+    uiPrefs: { showDetailPanel: false, showErrorBanner: true },
+    tokenSet: false,
+  });
+  assert.equal(p.$("project_id").value, "456");
+
+  // 重新扫描后关闭顶部错误栏：保留树上警告图标，重新开启无需重扫即可显示
+  p.reply({ op: "scan", export: scanExport });
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), false);
+  p.$("pref-show-error-banner").click();
+  assert.equal(
+    p.$("pref-show-error-banner").getAttribute("aria-checked"),
+    "false",
+  );
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), true);
+  assert.ok(
+    p
+      .$("list")
+      .querySelector('[data-endpoint="0"]')
+      .classList.contains("has-warning"),
+  );
+  assert.deepEqual(p.sent.at(-1), {
+    op: "save-ui-prefs",
+    uiPrefs: { showDetailPanel: false, showErrorBanner: false },
+  });
+  p.reply({
+    op: "ui-prefs",
+    uiPrefs: { showDetailPanel: false, showErrorBanner: false },
+  });
+
+  p.$("pref-show-error-banner").click();
+  assert.equal(
+    p.$("pref-show-error-banner").getAttribute("aria-checked"),
+    "true",
+  );
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), false);
+  assert.match(p.$("diagnostic-summary").textContent, /1 条未解析类型/);
+  p.reply({
+    op: "ui-prefs",
+    uiPrefs: { showDetailPanel: false, showErrorBanner: true },
+  });
+
+  // 保存失败时回滚至上次成功保存的偏好
+  p.$("pref-show-error-banner").click();
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), true);
+  p.reply({ op: "error", message: "存储失败" });
+  assert.equal(
+    p.$("pref-show-error-banner").getAttribute("aria-checked"),
+    "true",
+  );
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), false);
+
+  // 底部面板隐藏时 focus-endpoint 仅提示，不静默修改开关
+  p.receive({
+    op: "focus-endpoint",
+    operationId: exp.endpoints[0].operation.operationId,
+    tab: "debug",
+    projectRoot: "/project",
+  });
+  assert.equal(p.$("pref-show-detail").getAttribute("aria-checked"), "false");
+  assert.equal(p.$("detail-panel").classList.contains("hidden"), true);
+  assert.match(p.$("status").textContent, /底部接口详情面板已隐藏/);
+  p.dom.window.close();
+});
+
+test("重启恢复界面显示偏好并立即生效", () => {
+  const p = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {},
+    uiPrefs: { showDetailPanel: false, showErrorBanner: false },
+    tokenSet: false,
+  });
+  assert.equal(p.$("pref-show-detail").getAttribute("aria-checked"), "false");
+  assert.equal(
+    p.$("pref-show-error-banner").getAttribute("aria-checked"),
+    "false",
+  );
+  assert.equal(p.$("detail-panel").classList.contains("hidden"), true);
+  assert.equal(
+    p.window.document.body.classList.contains("detail-hidden"),
+    true,
+  );
+  p.reply({
+    op: "scan",
+    export: { ...exp, warnings: ["无法解析类型 Foo（src/Api.java）"] },
+  });
+  assert.equal(p.$("diagnostics").classList.contains("hidden"), true);
+  p.dom.window.close();
+});

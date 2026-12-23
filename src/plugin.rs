@@ -11,6 +11,7 @@ use openidea_plugin::{
     Error, HttpRequest, Invocation, Location, NotificationLevel, PickItem, Plugin, Position, Range,
     host, register_plugin,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -22,6 +23,44 @@ const MAX_ENDPOINT_EXTRA_FILES: usize = 64;
 pub const MAX_VIEW_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const VIEW_CHUNK_ENCODED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 4096;
+const UI_PREFS_KEY: &str = "ui:prefs";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiPrefs {
+    pub show_detail_panel: bool,
+    pub show_error_banner: bool,
+}
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            show_detail_panel: true,
+            show_error_banner: true,
+        }
+    }
+}
+
+pub fn load_ui_prefs() -> UiPrefs {
+    match host::storage::get(UI_PREFS_KEY) {
+        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => UiPrefs::default(),
+    }
+}
+
+fn save_ui_prefs(v: &Value) -> Result<UiPrefs, Error> {
+    let mut prefs = load_ui_prefs();
+    if let Some(show) = v.get("showDetailPanel").and_then(Value::as_bool) {
+        prefs.show_detail_panel = show;
+    }
+    if let Some(show) = v.get("showErrorBanner").and_then(Value::as_bool) {
+        prefs.show_error_banner = show;
+    }
+    host::storage::set(
+        UI_PREFS_KEY,
+        &serde_json::to_string(&prefs).map_err(|e| Error::Invalid(e.to_string()))?,
+    )?;
+    Ok(prefs)
+}
 
 enum PendingConfirmKind {
     Upload {
@@ -266,9 +305,14 @@ fn save_config(ctx: &Invocation, v: &Value) -> Result<(), Error> {
     )
 }
 fn config_state(ctx: &Invocation) -> Result<Value, Error> {
-    Ok(
-        json!({"op":"config","config":load_config(ctx)?,"tokenSet":host::secret_is_set("apifox_token"),"privateTokenSet":host::secret_is_set("apifox_private_token"),"projectRoot":project(ctx)?.root()?}),
-    )
+    Ok(json!({
+        "op": "config",
+        "config": load_config(ctx)?,
+        "uiPrefs": load_ui_prefs(),
+        "tokenSet": host::secret_is_set("apifox_token"),
+        "privateTokenSet": host::secret_is_set("apifox_private_token"),
+        "projectRoot": project(ctx)?.root()?
+    }))
 }
 fn take_pending_focus(root: &str) -> Option<(String, Option<String>)> {
     PENDING_FOCUS.with(|slot| {
@@ -301,7 +345,13 @@ fn panel_context(ctx: &Invocation) -> Result<Value, Error> {
         }
         Ok(state)
     } else {
-        Ok(json!({"op":"config","config":Config::default(),"tokenSet":false,"projectRoot":null}))
+        Ok(json!({
+            "op": "config",
+            "config": Config::default(),
+            "uiPrefs": load_ui_prefs(),
+            "tokenSet": false,
+            "projectRoot": null
+        }))
     }
 }
 fn relative(root: &str, path: &str) -> String {
@@ -1766,7 +1816,14 @@ impl Views for ApifoxHelper {
             }
             state
         } else {
-            json!({"op":"config","config":Config::default(),"tokenSet":false,"projectRoot":null,"snapshotAvailable":false})
+            json!({
+                "op": "config",
+                "config": Config::default(),
+                "uiPrefs": load_ui_prefs(),
+                "tokenSet": false,
+                "projectRoot": null,
+                "snapshotAvailable": false
+            })
         };
         let initial = initial
             .to_string()
@@ -1788,8 +1845,9 @@ impl Views for ApifoxHelper {
                 let v = &request;
                 let action = v["op"].as_str().unwrap_or("");
                 // 面板可能由宿主复用；读取、写入和网络动作都必须属于当前本地项目。
+                let project_mismatch = v["projectRoot"].as_str() != root.as_deref();
                 if !matches!(action, "init" | "context")
-                    && (root.is_none() || v["projectRoot"].as_str() != root.as_deref())
+                    && (project_mismatch || (root.is_none() && action != "save-ui-prefs"))
                 {
                     clear_pending_confirm();
                     let mut state = panel_context(ctx)?;
@@ -1802,6 +1860,7 @@ impl Views for ApifoxHelper {
                     action,
                     "init"
                         | "save-config"
+                        | "save-ui-prefs"
                         | "save-token"
                         | "delete-token"
                         | "scan"
@@ -1853,6 +1912,14 @@ impl Views for ApifoxHelper {
                         state["message"] = json!("配置已保存");
                         state["saved"] = json!(true);
                         Ok(state)
+                    }
+                    "save-ui-prefs" => {
+                        let prefs = save_ui_prefs(&v["uiPrefs"])?;
+                        Ok(json!({
+                            "op": "ui-prefs",
+                            "uiPrefs": prefs,
+                            "projectRoot": root,
+                        }))
                     }
                     "save-token" => {
                         let (secret_name, label) = secret_target(v["target"].as_str())?;
