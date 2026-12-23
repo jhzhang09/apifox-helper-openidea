@@ -1,11 +1,11 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.25"
+version = "0.1.26"
 description = "从 Java/Kotlin Spring、JAX-RS 源码生成 OpenAPI，预览嵌套响应模型，同步到 Apifox 并调试 HTTP 接口。"
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
-change-notes = "无关源码未完成时仍可扫描和同步其他接口。修复多模块同名类型、外部模型重复和诊断跳转，改进时间类型、Gradle 依赖及多模块同路径接口识别。"
+change-notes = "支持 OpenAPI 3 / Java / Kotlin 的 deprecated 解析与侧栏废弃标识；侧栏设置新增两个可独立持久化的显示开关，支持隐藏底部详情面板与顶部错误诊断栏。"
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.9"

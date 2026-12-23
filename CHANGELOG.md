@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.26 — 2026-12-23
+
+- 支持 OpenAPI 3 / Java / Kotlin 废弃标记解析与展示：支持 `@Operation(deprecated = true)`、`@Parameter(deprecated = true)`（含 `@Parameters` 与 `@Operation(parameters = ...)`）、`@Schema(deprecated = true)`、方法/控制器/参数/模型/枚举/字段级 `@Deprecated` 以及裸 Javadoc `@deprecated` 标签；展开的 Query DTO 与表单字段同步透传废弃状态；侧栏接口树为废弃接口添加删除线与提示，详情与参数约束栏展示废弃标记。
+- 侧栏「Apifox 设置」新增两个独立持久化界面显示开关（默认均为开启，全局存储于 `ui:prefs` 并跨项目、跨 IDE 重启保留，不污染项目同步配置，#18、#19）：支持隐藏底部接口详情与调试面板并释放接口树高度限制，以及隐藏顶部错误与诊断提示栏（保留节点 `⚠` 标记与上传前阻断校验）。
+
 ## 0.1.25 — 2026-12-19
 
 - 隔离未完成的 Java/Kotlin 文件，保留全项目诊断。按所选接口及其依赖判断是否阻止同步，处理带括号的目录名和侧栏跳转。
