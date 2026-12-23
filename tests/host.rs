@@ -1553,3 +1553,99 @@ fn confirm_action_rejects_invalid_or_replayed_id_without_uploading() {
     assert_eq!(cancelled["op"], "notice", "{cancelled}");
     assert!(h.requests().is_empty());
 }
+
+#[test]
+fn ui_prefs_default_true_persist_globally_and_survive_project_switch_and_corrupt_storage() {
+    let h = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    let mut p = ApifoxHelper;
+
+    // 默认在 render 与 init 中均为 true
+    let rendered = p.render("apifox", None, &h.invocation()).unwrap();
+    let Body::Html(html) = rendered.body else {
+        panic!("expected HTML view");
+    };
+    assert!(
+        html.contains(r#""showDetailPanel":true"#),
+        "missing default"
+    );
+    assert!(
+        html.contains(r#""showErrorBanner":true"#),
+        "missing default"
+    );
+
+    let init = view_message(&mut p, &h, json!({"op": "init"}));
+    assert_eq!(
+        init["uiPrefs"],
+        json!({"showDetailPanel": true, "showErrorBanner": true})
+    );
+
+    // 部分更新只修改传入字段
+    let saved = view_message(
+        &mut p,
+        &h,
+        json!({"op": "save-ui-prefs", "uiPrefs": {"showDetailPanel": false}}),
+    );
+    assert_eq!(saved["op"], "ui-prefs");
+    assert_eq!(
+        saved["uiPrefs"],
+        json!({"showDetailPanel": false, "showErrorBanner": true})
+    );
+
+    // save-config 不会覆盖 uiPrefs
+    view_message(
+        &mut p,
+        &h,
+        json!({"op": "save-config", "config": {"project_id": "123"}}),
+    );
+    let init = view_message(&mut p, &h, json!({"op": "init"}));
+    assert_eq!(
+        init["uiPrefs"],
+        json!({"showDetailPanel": false, "showErrorBanner": true})
+    );
+
+    // 切换项目以及新建插件实例（模拟重启）后仍保留
+    h.set_project_root(Some("/other-project"));
+    let mut restarted = ApifoxHelper;
+    let init_other = view_message(&mut restarted, &h, json!({"op": "init"}));
+    assert_eq!(
+        init_other["uiPrefs"],
+        json!({"showDetailPanel": false, "showErrorBanner": true})
+    );
+
+    // 无项目打开时（projectRoot: null）仍可读取和保存界面显示偏好
+    h.set_project_root(None);
+    let rendered_none = restarted.render("apifox", None, &h.invocation()).unwrap();
+    let Body::Html(html_none) = rendered_none.body else {
+        panic!("expected HTML view");
+    };
+    assert!(html_none.contains(r#""showDetailPanel":false"#));
+    restarted
+        .handle(
+            "apifox",
+            ViewEvent::Message(
+                json!({
+                    "op": "save-ui-prefs",
+                    "projectRoot": null,
+                    "uiPrefs": {"showErrorBanner": false}
+                })
+                .to_string(),
+            ),
+            &h.invocation(),
+        )
+        .unwrap();
+    let no_proj_reply: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(no_proj_reply["op"], "ui-prefs");
+    assert_eq!(
+        no_proj_reply["uiPrefs"],
+        json!({"showDetailPanel": false, "showErrorBanner": false})
+    );
+
+    // 存储损坏时安全回退为默认 true
+    host::storage::set("ui:prefs", "{not-json").unwrap();
+    h.set_project_root(Some("/project"));
+    let fallback = view_message(&mut restarted, &h, json!({"op": "init"}));
+    assert_eq!(
+        fallback["uiPrefs"],
+        json!({"showDetailPanel": true, "showErrorBanner": true})
+    );
+}
