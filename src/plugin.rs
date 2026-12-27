@@ -30,12 +30,15 @@ const UI_PREFS_KEY: &str = "ui:prefs";
 pub struct UiPrefs {
     pub show_detail_panel: bool,
     pub show_error_banner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_height_px: Option<u32>,
 }
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             show_detail_panel: true,
             show_error_banner: true,
+            tree_height_px: None,
         }
     }
 }
@@ -55,11 +58,58 @@ fn save_ui_prefs(v: &Value) -> Result<UiPrefs, Error> {
     if let Some(show) = v.get("showErrorBanner").and_then(Value::as_bool) {
         prefs.show_error_banner = show;
     }
+    if let Some(raw_height) = v.get("treeHeightPx") {
+        if raw_height.is_null() {
+            prefs.tree_height_px = None;
+        } else if let Some(h) = raw_height.as_u64() {
+            prefs.tree_height_px = Some((h as u32).clamp(120, 1200));
+        }
+    }
     host::storage::set(
         UI_PREFS_KEY,
         &serde_json::to_string(&prefs).map_err(|e| Error::Invalid(e.to_string()))?,
     )?;
     Ok(prefs)
+}
+
+fn sync_fp_key(root: &str) -> String {
+    format!("sync-fp:{root}")
+}
+
+pub fn load_sync_fingerprints(root: &str) -> std::collections::BTreeMap<String, String> {
+    match host::storage::get(&sync_fp_key(root)) {
+        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => std::collections::BTreeMap::new(),
+    }
+}
+
+fn record_sync_fingerprints(root: &str, batches: &[UploadBatch]) {
+    if root.is_empty() {
+        return;
+    }
+    let mut map = load_sync_fingerprints(root);
+    let mut changed = false;
+    for batch in batches {
+        for (op_id, fp) in &batch.fingerprints {
+            if !op_id.is_empty() && !fp.is_empty() {
+                map.insert(op_id.clone(), fp.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    while map.len() > 5000 {
+        if let Some(first) = map.keys().next().cloned() {
+            map.remove(&first);
+        } else {
+            break;
+        }
+    }
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = host::storage::set(&sync_fp_key(root), &raw);
+    }
 }
 
 enum PendingConfirmKind {
@@ -69,6 +119,7 @@ enum PendingConfirmKind {
     Export {
         format: crate::export::Format,
         document: Value,
+        base_url: String,
         endpoint_count: usize,
         warning_count: usize,
         notice_count: usize,
@@ -171,9 +222,11 @@ fn finish_panel_upload(
             task.report(0, None, Some("正在上传到 Apifox..."));
             let summary =
                 run_upload_batches(&batches, Some(task)).map_err(|e| cancelled_error(stage, e))?;
+            record_sync_fingerprints(root, &batches);
             Ok(json!({
                 "op": "notice",
-                "message": format!("同步完成：{summary}")
+                "message": format!("同步完成：{summary}"),
+                "syncedFingerprints": load_sync_fingerprints(root),
             }))
         }
         ConfirmOutcome::Declined => Ok(json!({"op": "notice", "message": "已取消同步"})),
@@ -223,6 +276,7 @@ fn finish_panel_export(
                     PendingConfirmKind::Export {
                         format,
                         document: export.document,
+                        base_url: export.detected_url,
                         endpoint_count: export.endpoints.len(),
                         warning_count: export.warnings.len(),
                         notice_count: export.notices.len(),
@@ -241,8 +295,11 @@ fn finish_panel_export(
     }
     *stage = "写入 OpenAPI 文件";
     task.report(0, None, Some("正在写入 OpenAPI 文件..."));
-    p.write_file(path, &format.render(&export.document)?)
-        .map_err(|e| cancelled_error(stage, e))?;
+    p.write_file(
+        path,
+        &format.render_with_base_url(&export.document, &export.detected_url)?,
+    )
+    .map_err(|e| cancelled_error(stage, e))?;
     Ok(json!({
         "op": "notice",
         "message": format!(
@@ -277,6 +334,8 @@ fn save_config(ctx: &Invocation, v: &Value) -> Result<(), Error> {
     config.module_urls = stored.module_urls;
     config.global_headers = stored.global_headers;
     config.base_url = stored.base_url;
+    config.debug_envs = stored.debug_envs;
+    config.active_debug_env = stored.active_debug_env;
     let target_changed = config.project_id != stored.project_id
         || config.private_api_url.trim() != stored.private_api_url.trim();
     if v.get("module_settings").is_none() {
@@ -311,7 +370,8 @@ fn config_state(ctx: &Invocation) -> Result<Value, Error> {
         "uiPrefs": load_ui_prefs(),
         "tokenSet": host::secret_is_set("apifox_token"),
         "privateTokenSet": host::secret_is_set("apifox_private_token"),
-        "projectRoot": project(ctx)?.root()?
+        "projectRoot": project(ctx)?.root()?,
+        "syncedFingerprints": load_sync_fingerprints(&project(ctx)?.root()?),
     }))
 }
 fn take_pending_focus(root: &str) -> Option<(String, Option<String>)> {
@@ -355,10 +415,19 @@ fn panel_context(ctx: &Invocation) -> Result<Value, Error> {
     }
 }
 fn relative(root: &str, path: &str) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .trim_start_matches('/')
-        .replace('\\', "/")
+    let norm_root = root.replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+    let norm_path = path.replace('\\', "/");
+    let stripped = if !norm_root.is_empty()
+        && (norm_path == norm_root
+            || (norm_path.starts_with(norm_root)
+                && norm_path.as_bytes().get(norm_root.len()) == Some(&b'/')))
+    {
+        &norm_path[norm_root.len()..]
+    } else {
+        norm_path.as_str()
+    };
+    stripped.trim_start_matches('/').to_string()
 }
 struct ProjectSources {
     classes: Vec<source::Class>,
@@ -556,12 +625,13 @@ fn load_project_sources(
         if files.len() >= 1000 {
             return Err("基础配置文件超过扫描上限".into());
         }
-        for path in files
-            .into_iter()
-            .filter(|p| !source::ignored_path(&relative(root, p)))
-        {
+        for path in files {
+            let rel = relative(root, &path);
+            if source::ignored_path(&rel) {
+                continue;
+            }
             let text = project.read_file(&path)?;
-            if let Err(error) = settings.config(&path, &text) {
+            if let Err(error) = settings.config(&rel, &text) {
                 config_notices.push(error);
             }
         }
@@ -768,12 +838,13 @@ fn load_endpoint_sources(project: &host::Project, root: &str) -> Result<ProjectS
         if files.len() >= 1000 {
             return Err("基础配置文件超过扫描上限".into());
         }
-        for path in files
-            .into_iter()
-            .filter(|p| !source::ignored_path(&relative(root, p)))
-        {
+        for path in files {
+            let rel = relative(root, &path);
+            if source::ignored_path(&rel) {
+                continue;
+            }
             let text = project.read_file(&path)?;
-            if let Err(error) = settings.config(&path, &text) {
+            if let Err(error) = settings.config(&rel, &text) {
                 config_notices.push(error);
             }
         }
@@ -832,7 +903,9 @@ fn scan_with_task(
                 .iter()
                 .map(|p| relative(&root, p))
                 .collect();
-            if scope.paths.is_empty() {
+            if scope.paths.iter().any(|p| p.is_empty() || p == ".") {
+                scope.paths.clear();
+            } else if scope.paths.is_empty() {
                 if let Some(e) = ctx.editor() {
                     scope.paths.push(relative(&root, &e.path()));
                 } else {
@@ -1029,6 +1102,7 @@ pub struct UploadBatch {
     pub label: String,
     pub endpoint_count: usize,
     pub prefixes: Vec<String>,
+    pub fingerprints: Vec<(String, String)>,
 }
 
 pub fn effective_upload_prefix<'a>(
@@ -1171,12 +1245,20 @@ pub fn upload_batches(config: &Config, export: &Export) -> Result<Vec<UploadBatc
         }
         let mut batch_config = config.clone();
         batch_config.module = target;
+        let fingerprints: Vec<(String, String)> = endpoints
+            .iter()
+            .filter_map(|ep| {
+                let op_id = ep.operation["operationId"].as_str()?;
+                (!ep.fingerprint.is_empty()).then(|| (op_id.to_string(), ep.fingerprint.clone()))
+            })
+            .collect();
         batches.push(UploadBatch {
             config: batch_config,
             document,
             label: batch_label(target, &endpoints),
             endpoint_count: endpoints.len(),
             prefixes: prefixes.into_iter().collect(),
+            fingerprints,
         });
     }
     Ok(batches)
@@ -1197,6 +1279,15 @@ fn run_upload_batches(batches: &[UploadBatch], task: Option<&host::Task>) -> Res
     let mut done: Vec<String> = Vec::new();
     for (index, batch) in batches.iter().enumerate() {
         if task.is_some_and(|t| t.is_cancelled()) {
+            if !done.is_empty() {
+                return Err(Error::Failed(format!(
+                    "已完成 {}；第 {}/{} 批（{}）开始前已取消",
+                    done.join("；"),
+                    index + 1,
+                    batches.len(),
+                    batch.label
+                )));
+            }
             return Err(Error::Cancelled);
         }
         if let Some(t) = task {
@@ -1282,8 +1373,25 @@ fn prepare_upload_confirmation(
     } else {
         String::new()
     };
+    let preview_lines: Vec<String> = export
+        .endpoints
+        .iter()
+        .take(10)
+        .map(|ep| format!("- {} {}", ep.method, ep.path))
+        .collect();
+    let preview_note = if preview_lines.is_empty() {
+        String::new()
+    } else if export.endpoints.len() > 10 {
+        format!(
+            "\n接口明细：\n{}\n… 等共 {} 个接口",
+            preview_lines.join("\n"),
+            export.endpoints.len()
+        )
+    } else {
+        format!("\n接口明细：\n{}", preview_lines.join("\n"))
+    };
     let body = format!(
-        "目标服务器：{}。将 {} 个接口及其数据模型同步到项目 {}，目标接口目录 {}，覆盖策略 {}。有 {} 条结构提示，请核对预览；源码未确定的动态字段或泛型保持开放结构。{}{}是否继续？",
+        "目标服务器：{}。将 {} 个接口及其数据模型同步到项目 {}，目标接口目录 {}，覆盖策略 {}。有 {} 条结构提示，请核对预览；源码未确定的动态字段或泛型保持开放结构。{}{}是否继续？{preview_note}",
         config.server()?,
         export.endpoints.len(),
         config.project_id,
@@ -1324,10 +1432,11 @@ fn confirm_upload_with_task(
     if let Some(t) = task {
         t.report(0, None, Some("正在上传到 Apifox..."));
     }
-    Ok(Some(format!(
-        "同步完成：{}",
-        run_upload_batches(&batches, task)?
-    )))
+    let summary = run_upload_batches(&batches, task)?;
+    if let Ok(root) = project(ctx).and_then(|p| p.root()) {
+        record_sync_fingerprints(&root, &batches);
+    }
+    Ok(Some(format!("同步完成：{summary}")))
 }
 fn configure(ctx: &Invocation) -> Result<Option<String>, Error> {
     let mut c = load_config(ctx)?;
@@ -1452,7 +1561,10 @@ pub fn debug_request(v: &Value) -> Result<HttpRequest, Error> {
         serde_json::from_value(v.get("headers").cloned().unwrap_or(json!([])))
             .map_err(|_| Error::Invalid("请求头必须是名称和值的数组".into()))?;
     if headers.iter().any(|(k, v)| {
-        k.contains(['\r', '\n']) || v.contains(['\r', '\n']) || v.contains("{{secret:")
+        k.chars().any(char::is_control)
+            || v.chars().any(char::is_control)
+            || k.contains("{{secret:")
+            || v.contains("{{secret:")
     }) {
         return Err("请求头无效，或试图将 Apifox 访问令牌用于接口调试".into());
     }
@@ -1600,6 +1712,32 @@ fn cursor_endpoint_id(ctx: &Invocation) -> Option<(String, String)> {
     if classes.is_empty() {
         return None;
     }
+    if let Ok(Some(snap)) = crate::snapshot::load(&root) {
+        if let Some(ep) = snap.export.endpoints.iter().find(|e| {
+            (e.file == rel || e.declaration_file.as_deref() == Some(rel.as_str()))
+                && e.line <= line
+                && line <= e.end_line
+        }) {
+            return ep.operation["operationId"]
+                .as_str()
+                .map(|id| (root, id.to_string()));
+        }
+        for c in &classes {
+            for m in &c.methods {
+                if m.start_line <= line && m.end_line >= line {
+                    let handler = format!("{}.{}", c.name, m.name);
+                    if let Some(ep) = snap.export.endpoints.iter().find(|e| {
+                        (e.file == rel || e.declaration_file.as_deref() == Some(rel.as_str()))
+                            && e.handler == handler
+                    }) {
+                        return ep.operation["operationId"]
+                            .as_str()
+                            .map(|id| (root, id.to_string()));
+                    }
+                }
+            }
+        }
+    }
     let single = openapi::generate(
         &classes,
         &Scope {
@@ -1612,25 +1750,6 @@ fn cursor_endpoint_id(ctx: &Invocation) -> Option<(String, String)> {
         return ep.operation["operationId"]
             .as_str()
             .map(|id| (root, id.to_string()));
-    }
-    if let Ok(Some(snap)) = crate::snapshot::load(&root) {
-        for c in &classes {
-            for m in &c.methods {
-                if m.start_line <= line && m.end_line >= line {
-                    let handler = format!("{}.{}", c.name, m.name);
-                    if let Some(ep) = snap
-                        .export
-                        .endpoints
-                        .iter()
-                        .find(|e| e.file == rel && e.handler == handler)
-                    {
-                        return ep.operation["operationId"]
-                            .as_str()
-                            .map(|id| (root, id.to_string()));
-                    }
-                }
-            }
-        }
     }
     None
 }
@@ -1762,7 +1881,11 @@ impl Plugin for ApifoxHelper {
                         .map(|s| schema_example(&export.document, s))
                         .and_then(|v| serde_json::to_string_pretty(&v).ok())
                         .unwrap_or_else(|| "{}".into());
-                    host::input_multiline("请求体 JSON", Some(&default_body))?
+                    let Some(text) = host::input_multiline("请求体 JSON", Some(&default_body))?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(text)
                 } else {
                     None
                 };
@@ -1841,6 +1964,25 @@ impl Views for ApifoxHelper {
             let request: Value =
                 serde_json::from_str(&message).map_err(|e| Error::Invalid(e.to_string()))?;
             let root = ctx.project().map(|p| p.root()).transpose()?;
+            if request["op"].as_str() == Some("focus-ack") {
+                if let (Some(req_root), Some(msg_root), Some(op_id)) = (
+                    root.as_deref(),
+                    request["projectRoot"].as_str(),
+                    request["operationId"].as_str(),
+                ) && req_root == msg_root
+                {
+                    PENDING_FOCUS.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        if guard
+                            .as_ref()
+                            .is_some_and(|(r, id, _)| r == req_root && id == op_id)
+                        {
+                            *guard = None;
+                        }
+                    });
+                }
+                return Ok(());
+            }
             let result = (|| -> Result<Value, Error> {
                 let v = &request;
                 let action = v["op"].as_str().unwrap_or("");
@@ -1950,6 +2092,56 @@ impl Views for ApifoxHelper {
                             "message": format!("{label} 已从系统密钥库清除"),
                         }))
                     }
+                    "list-targets" => {
+                        let mut config = load_config(ctx)?;
+                        if let Some(address) = v["private_api_url"].as_str() {
+                            config.private_api_url = address.into();
+                        }
+                        if let Some(id) = v["project_id"].as_str() {
+                            config.project_id = id.trim().into();
+                        }
+                        if let Some(b) = v.get("branch") {
+                            config.branch = b
+                                .as_u64()
+                                .or_else(|| b.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                        }
+                        let server = config.server()?;
+                        let mut notices = Vec::new();
+                        let branches = match apifox::list_branches(&config) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                notices.push(format!("分支加载失败：{err}"));
+                                Vec::new()
+                            }
+                        };
+                        let endpoint_folders = match apifox::list_folders(&config, false) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                notices.push(format!("接口目录加载失败：{err}"));
+                                Vec::new()
+                            }
+                        };
+                        let schema_folders = match apifox::list_folders(&config, true) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                notices.push(format!("模型目录加载失败：{err}"));
+                                Vec::new()
+                            }
+                        };
+                        if notices.len() == 3 {
+                            return Err(Error::Failed(notices.join("；")));
+                        }
+                        Ok(json!({
+                            "op": "targets",
+                            "projectId": config.project_id,
+                            "server": server,
+                            "branch": config.branch,
+                            "branches": branches,
+                            "endpointFolders": endpoint_folders,
+                            "schemaFolders": schema_folders,
+                            "notices": notices,
+                        }))
+                    }
                     "save-debug" => {
                         let mut config = load_config(ctx)?;
                         let module = v["modulePath"].as_str().ok_or("缺少模块路径")?;
@@ -1972,15 +2164,26 @@ impl Views for ApifoxHelper {
                         config.module_urls.insert(module.into(), base.into());
                         config.global_headers =
                             v["headers"].as_str().ok_or("缺少默认请求头")?.to_owned();
+                        if let Some(raw_envs) = v.get("debug_envs") {
+                            config.debug_envs = serde_json::from_value(raw_envs.clone())
+                                .map_err(|_| Error::Invalid("调试环境格式无效".into()))?;
+                        }
+                        if let Some(active) = v.get("active_debug_env").and_then(Value::as_str) {
+                            config.active_debug_env = active.trim().to_string();
+                        }
                         config.validate_headers()?;
                         host::storage::set(
                             &key(ctx)?,
                             &serde_json::to_string(&config)
                                 .map_err(|e| Error::Invalid(e.to_string()))?,
                         )?;
-                        Ok(
-                            json!({"op":"debug-saved","module_urls":config.module_urls,"global_headers":config.global_headers}),
-                        )
+                        Ok(json!({
+                            "op": "debug-saved",
+                            "module_urls": config.module_urls,
+                            "global_headers": config.global_headers,
+                            "debug_envs": config.debug_envs,
+                            "active_debug_env": config.active_debug_env,
+                        }))
                     }
                     "scan" => {
                         // 侧栏扫描固定整个项目，局部导出命令不会覆盖完整快照。
@@ -2104,15 +2307,18 @@ impl Views for ApifoxHelper {
                                 task.report(0, None, Some("正在上传到 Apifox..."));
                                 let summary = run_upload_batches(&batches, Some(&task))
                                     .map_err(|e| cancelled_error("上传 OpenAPI 到 Apifox", e))?;
+                                record_sync_fingerprints(root_dir, &batches);
                                 Ok(json!({
                                     "op": "notice",
-                                    "message": format!("同步完成：{summary}")
+                                    "message": format!("同步完成：{summary}"),
+                                    "syncedFingerprints": load_sync_fingerprints(root_dir),
                                 }))
                             }
                             (
                                 PendingConfirmKind::Export {
                                     format,
                                     document,
+                                    base_url,
                                     endpoint_count,
                                     warning_count,
                                     notice_count,
@@ -2123,7 +2329,10 @@ impl Views for ApifoxHelper {
                                 task.report(0, None, Some("正在写入 OpenAPI 文件..."));
                                 let p = project(ctx)?;
                                 let path = format.path();
-                                p.write_file(path, &format.render(&document)?)?;
+                                p.write_file(
+                                    path,
+                                    &format.render_with_base_url(&document, &base_url)?,
+                                )?;
                                 Ok(json!({
                                     "op": "notice",
                                     "message": format!(
@@ -2538,6 +2747,7 @@ mod tests {
             label: "默认模块".into(),
             endpoint_count: 0,
             prefixes: Vec::new(),
+            fingerprints: Vec::new(),
         }];
 
         // 任务未取消且原生确认返回 Cancelled 时，应降级为侧栏二次确认
@@ -2571,6 +2781,7 @@ mod tests {
                 label: "默认模块".into(),
                 endpoint_count: 0,
                 prefixes: Vec::new(),
+                fingerprints: Vec::new(),
             }],
             "确认同步？".into(),
             &cancelled_task,
@@ -2662,6 +2873,7 @@ mod tests {
                     label: "默认模块".into(),
                     endpoint_count: 0,
                     prefixes: Vec::new(),
+                    fingerprints: Vec::new(),
                 }],
             },
         );

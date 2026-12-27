@@ -928,6 +928,242 @@
       body.detail-hidden .list {
         max-height: none;
       }
+      body.detail-hidden .split-resizer {
+        display: none;
+      }
+      .verb-get {
+        color: #177245;
+      }
+      .verb-post {
+        color: #b45309;
+      }
+      .verb-put {
+        color: #1d4ed8;
+      }
+      .verb-patch {
+        color: #7e22ce;
+      }
+      .verb-delete {
+        color: #cf3656;
+      }
+      .verb-head,
+      .verb-options {
+        color: var(--muted);
+      }
+      @media (prefers-color-scheme: dark) {
+        .verb-get {
+          color: #4cc38a;
+        }
+        .verb-post {
+          color: #f59e0b;
+        }
+        .verb-put {
+          color: #6ca8f5;
+        }
+        .verb-patch {
+          color: #c084fc;
+        }
+        .verb-delete {
+          color: #fa7893;
+        }
+      }
+      .filter-bar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding: 6px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      .filter-chip {
+        padding: 2px 8px;
+        font-size: 11px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        color: var(--muted);
+      }
+      .filter-chip[aria-pressed="true"] {
+        border-color: var(--focus);
+        color: var(--focus);
+        font-weight: 600;
+      }
+      .filter-method {
+        padding: 2px 6px;
+        font-size: 11px;
+        margin-left: auto;
+      }
+      .multi-select-bar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding: 6px 8px;
+        margin-bottom: 6px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--surface);
+        font-size: 11px;
+      }
+      .multi-select-bar button {
+        padding: 3px 7px;
+        font-size: 11px;
+      }
+      .tree-check {
+        flex: 0 0 auto;
+        width: 14px;
+        height: 14px;
+        margin: 2px 0 0;
+        padding: 0;
+        cursor: pointer;
+      }
+      .change-badge {
+        display: inline-block;
+        flex: 0 0 auto;
+        padding: 0 4px;
+        border-radius: 3px;
+        font-size: 10px;
+        line-height: 1.5;
+        font-weight: 600;
+        background: #fef3c7;
+        color: #92400e;
+      }
+      .change-badge.is-new {
+        background: #dcfce7;
+        color: #166534;
+      }
+      @media (prefers-color-scheme: dark) {
+        .change-badge {
+          background: #422006;
+          color: #fde68a;
+        }
+        .change-badge.is-new {
+          background: #052e16;
+          color: #86efac;
+        }
+      }
+      .split-resizer {
+        height: 6px;
+        margin: 4px 0;
+        border-radius: 3px;
+        cursor: ns-resize;
+        display: grid;
+        place-items: center;
+      }
+      .split-resizer::after {
+        content: "";
+        width: 36px;
+        height: 2px;
+        border-radius: 999px;
+        background: var(--line);
+      }
+      .split-resizer:hover::after,
+      .split-resizer:focus-visible::after {
+        background: var(--focus);
+      }
+      .detail-header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding: 6px 8px;
+        margin-top: 4px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--surface);
+      }
+      .detail-header-route {
+        flex: 1 1 120px;
+        min-width: 0;
+        font:
+          11px ui-monospace,
+          SFMono-Regular,
+          monospace;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .detail-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .detail-header-actions button {
+        padding: 2px 6px;
+        font-size: 11px;
+      }
+      .settings-advanced {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 6px 8px;
+        background: var(--surface);
+      }
+      .settings-advanced > summary {
+        font-weight: 600;
+        font-size: 11px;
+        padding: 2px 0;
+      }
+      .settings-advanced-body {
+        display: grid;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .target-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 6px;
+      }
+      .targets-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .targets-head button {
+        padding: 3px 7px;
+        font-size: 11px;
+      }
+      .debug-env-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .debug-env-row select,
+      .debug-env-row input {
+        flex: 1 1 100px;
+        width: auto;
+      }
+      .debug-env-row button {
+        padding: 4px 8px;
+        font-size: 11px;
+      }
+      .json-invalid {
+        border-color: var(--accent) !important;
+      }
+      .json-hint {
+        font-size: 11px;
+        color: var(--accent);
+        margin: -4px 0 0;
+      }
+      .response-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+      }
+      .response-toolbar button,
+      .response-toolbar select {
+        padding: 3px 7px;
+        font-size: 11px;
+      }
+      .response-toolbar select {
+        flex: 1 1 140px;
+      }
     </style>
   </head>
   <body>
@@ -940,13 +1176,6 @@
         <p id="config-project" class="hint">
           配置按当前本地项目保存，保存后下次自动载入。
         </p>
-        <label class="config-row"
-          >私有化 API 地址<input
-            id="private_api_url"
-            type="url"
-            placeholder="留空使用公网 SaaS"
-            title="填写管理员提供的 HTTPS API 根地址，可包含网关路径前缀"
-        /></label>
         <div class="token-field" id="token-field">
           <span id="token-label">访问令牌</span>
           <div class="token-controls">
@@ -1022,27 +1251,6 @@
           </div>
           <p id="project-change-status" class="hint hidden" role="status"></p>
         </div>
-        <label class="config-row"
-          >接口目录 ID<input
-            placeholder="留空为根目录"
-            id="endpoint_folder"
-            inputmode="numeric" /></label
-        ><label class="config-row"
-          >模型目录 ID<input
-            placeholder="留空为根目录"
-            id="schema_folder"
-            inputmode="numeric" /></label
-        ><label class="config-row"
-          >分支 ID<input
-            placeholder="留空为主分支"
-            id="branch"
-            inputmode="numeric" /></label
-        ><label class="config-row"
-          >模块 ID<input
-            placeholder="留空为默认模块"
-            id="module"
-            inputmode="numeric"
-        /></label>
         <div class="config-modules">
           <div class="config-modules-head">
             <span>模块映射</span
@@ -1056,14 +1264,77 @@
           <p id="module-mapping-status" class="hint" role="status"></p>
           <div id="module-rows"></div>
         </div>
-        <label class="config-row"
-          >已有文档的处理<select id="overwrite">
-            <option value="AUTO_MERGE">自动合并</option>
-            <option value="OVERWRITE_EXISTING">覆盖</option>
-            <option value="KEEP_EXISTING">保留已有文档</option>
-            <option value="CREATE_NEW">创建新文档</option>
-          </select></label
-        ><label class="config-row">文档标题<input id="title" /></label>
+        <details id="settings-advanced" class="settings-advanced">
+          <summary>高级同步选项（私服、目录、分支、覆盖策略）</summary>
+          <div class="settings-advanced-body">
+            <label class="config-row"
+              >私有化 API 地址<input
+                id="private_api_url"
+                type="url"
+                placeholder="留空使用公网 SaaS"
+                title="填写管理员提供的 HTTPS API 根地址，可包含网关路径前缀"
+            /></label>
+            <div class="targets-head">
+              <span>在线目录与分支</span>
+              <button id="load-targets" type="button">获取目录与分支</button>
+            </div>
+            <p id="targets-status" class="hint hidden" role="status"></p>
+            <label class="config-row"
+              >分支 ID
+              <span class="target-row">
+                <select id="branch-select" aria-label="选择分支">
+                  <option value="">默认 / 主分支</option>
+                </select>
+                <input
+                  placeholder="留空为主分支"
+                  id="branch"
+                  inputmode="numeric"
+                />
+              </span>
+            </label>
+            <label class="config-row"
+              >接口目录 ID
+              <span class="target-row">
+                <select id="endpoint-folder-select" aria-label="选择接口目录">
+                  <option value="">根目录</option>
+                </select>
+                <input
+                  placeholder="留空为根目录"
+                  id="endpoint_folder"
+                  inputmode="numeric"
+                />
+              </span>
+            </label>
+            <label class="config-row"
+              >模型目录 ID
+              <span class="target-row">
+                <select id="schema-folder-select" aria-label="选择模型目录">
+                  <option value="">根目录</option>
+                </select>
+                <input
+                  placeholder="留空为根目录"
+                  id="schema_folder"
+                  inputmode="numeric"
+                />
+              </span>
+            </label>
+            <label class="config-row"
+              >模块 ID<input
+                placeholder="留空为默认模块"
+                id="module"
+                inputmode="numeric"
+            /></label>
+            <label class="config-row"
+              >已有文档的处理<select id="overwrite">
+                <option value="AUTO_MERGE">自动合并</option>
+                <option value="OVERWRITE_EXISTING">覆盖</option>
+                <option value="KEEP_EXISTING">保留已有文档</option>
+                <option value="CREATE_NEW">创建新文档</option>
+              </select></label
+            >
+            <label class="config-row">文档标题<input id="title" /></label>
+          </div>
+        </details>
         <button id="save-config">保存项目配置</button>
         <div class="config-prefs">
           <div class="config-prefs-head">界面显示（即时生效，跨重启保留）</div>
@@ -1102,6 +1373,44 @@
         aria-label="筛选接口"
         placeholder="搜索模块、包、Controller、接口名称或路径"
       /><button id="scan" title="扫描整个项目的业务源码">扫描接口</button>
+    </div>
+    <div class="filter-bar" aria-label="快捷筛选">
+      <button
+        id="filter-errors"
+        type="button"
+        class="filter-chip"
+        aria-pressed="false"
+      >
+        仅看错误
+      </button>
+      <button
+        id="filter-hide-deprecated"
+        type="button"
+        class="filter-chip"
+        aria-pressed="false"
+      >
+        隐藏废弃
+      </button>
+      <button
+        id="filter-changed"
+        type="button"
+        class="filter-chip"
+        aria-pressed="false"
+      >
+        仅看变更
+      </button>
+      <select
+        id="filter-method"
+        class="filter-method"
+        aria-label="按 HTTP 方法筛选"
+      >
+        <option value="">全部方法</option>
+        <option value="GET">GET</option>
+        <option value="POST">POST</option>
+        <option value="PUT">PUT</option>
+        <option value="PATCH">PATCH</option>
+        <option value="DELETE">DELETE</option>
+      </select>
     </div>
     <div id="status" class="status" role="status">
       点击扫描接口，读取整个项目的业务源码（排除测试源码）。
@@ -1146,7 +1455,23 @@
           展开全部</button
         ><button id="collapse-all" class="tree-control" title="折叠到模块">
           折叠全部</button
+        ><button
+          id="multi-select-toggle"
+          type="button"
+          class="tree-control"
+          aria-pressed="false"
+          title="开启后可跨 Controller 勾选多个接口批量上传或导出"
+        >
+          多选</button
         ><span id="count">0 个接口</span>
+      </div>
+      <div id="multi-select-bar" class="multi-select-bar hidden">
+        <span id="multi-select-count">已选 0 个</span>
+        <button id="batch-upload" type="button">上传所选</button>
+        <button id="batch-upload-changed" type="button">上传变更</button>
+        <button id="batch-export-yaml" type="button">导出 YAML</button>
+        <button id="batch-export-http" type="button">导出 .http</button>
+        <button id="batch-clear" type="button">清空</button>
       </div>
       <div id="list" class="list">
         <div class="empty">
@@ -1156,7 +1481,41 @@
       <p class="hint tree-help">
         右键文件夹或接口上传、导出；双击接口跳转源码。
       </p>
+      <div
+        id="split-resizer"
+        class="split-resizer"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="调整接口列表高度"
+        tabindex="0"
+      ></div>
       <div id="detail-panel">
+        <div id="detail-header" class="detail-header hidden">
+          <span id="detail-method" class="verb"></span>
+          <span id="detail-route" class="detail-header-route"></span>
+          <span id="detail-change" class="change-badge hidden"></span>
+          <div class="detail-header-actions">
+            <button id="header-copy-path" type="button" title="复制接口路径">
+              复制路径
+            </button>
+            <button id="header-copy-http" type="button" title="复制 .http 请求">
+              .http
+            </button>
+            <button
+              id="header-copy-ts"
+              type="button"
+              title="复制关联 TypeScript 类型"
+            >
+              TS
+            </button>
+            <button id="header-sync" type="button" title="上传此接口到 Apifox">
+              上传
+            </button>
+            <button id="header-locate" type="button" title="跳转到源码定义">
+              定位
+            </button>
+          </div>
+        </div>
         <nav aria-label="接口详情">
           <button data-tab="model" aria-selected="true">请求与响应</button
           ><button data-tab="spec" aria-selected="false">OpenAPI</button
@@ -1185,9 +1544,27 @@
         </section>
         <section id="debug" class="hidden">
           <details>
-            <summary>调试设置 · 前置 URL 与默认请求头</summary>
+            <summary>调试设置 · 环境、前置 URL 与默认请求头</summary>
             <div class="form">
               <p id="debug-module" class="hint"></p>
+              <div class="debug-env-row">
+                <select id="debug-env-select" aria-label="选择调试环境">
+                  <option value="">模块默认设置</option>
+                </select>
+                <input
+                  id="debug-env-name"
+                  placeholder="环境名称（如 Dev）"
+                  aria-label="调试环境名称"
+                />
+                <button id="save-debug-env" type="button">存为环境</button>
+                <button
+                  id="delete-debug-env"
+                  type="button"
+                  class="secondary hidden"
+                >
+                  删除
+                </button>
+              </div>
               <label
                 >前置 URL 来源<select id="url-mode">
                   <option value="auto">自动识别</option>
@@ -1235,8 +1612,11 @@
                 rows="1"
                 title="请求头（JSON 键值对象）"
               >
-{}</textarea></label
-            ><label>请求体<textarea id="body" rows="1"></textarea></label>
+{}</textarea>
+            </label>
+            <p id="headers-hint" class="json-hint hidden" role="status"></p>
+            <label>请求体<textarea id="body" rows="1"></textarea></label>
+            <p id="body-hint" class="json-hint hidden" role="status"></p>
             <div class="debug-actions">
               <button id="send">发送请求</button>
               <button
@@ -1247,10 +1627,26 @@
               >
                 生成测试数据
               </button>
+              <button
+                id="format-debug-json"
+                type="button"
+                class="secondary"
+                title="格式化请求头与请求体 JSON"
+              >
+                格式化 JSON
+              </button>
               <button id="reset-debug" type="button" class="secondary">
                 重置示例
               </button>
             </div>
+          </div>
+          <div class="response-toolbar">
+            <button id="copy-response" type="button" class="secondary">
+              复制响应
+            </button>
+            <select id="debug-history" aria-label="最近调试记录">
+              <option value="">最近调试记录（0）</option>
+            </select>
           </div>
           <pre id="response">尚未发送请求</pre>
         </section>
@@ -1266,6 +1662,11 @@
       <button role="menuitem" data-action="upload">上传到 Apifox</button>
       <button role="menuitem" data-action="yaml">导出 OpenAPI (YAML)</button>
       <button role="menuitem" data-action="json">导出 OpenAPI (JSON)</button>
+      <button role="menuitem" data-action="http">导出 .http 请求文件</button>
+      <button role="menuitem" data-action="markdown">导出 Markdown 文档</button>
+      <button role="menuitem" data-action="typescript">
+        导出 TypeScript 类型
+      </button>
       <button role="menuitem" data-action="upload-visible" class="hidden">
         上传当前筛选接口
       </button>
@@ -1280,6 +1681,15 @@
       </button>
       <button role="menuitem" data-action="copy-curl" class="hidden">
         复制 cURL 命令
+      </button>
+      <button role="menuitem" data-action="copy-http" class="hidden">
+        复制 .http 请求
+      </button>
+      <button role="menuitem" data-action="copy-ts" class="hidden">
+        复制 TypeScript 类型
+      </button>
+      <button role="menuitem" data-action="copy-md" class="hidden">
+        复制 Markdown 文档
       </button>
       <button role="menuitem" data-action="navigate" class="hidden">
         跳转到源码定义
@@ -1305,6 +1715,7 @@
         pickerActive = -1,
         pendingAction = null,
         pendingConfirm = null,
+        pendingDebugOperationId = null,
         lastConfirmedAction = null,
         configDirty = false,
         result = null,
@@ -1328,13 +1739,32 @@
         moduleListMessage = "",
         moduleDrafts = new Map(),
         lastRemoteProjectId = "";
-      let uiPrefs = { showDetailPanel: true, showErrorBanner: true };
+      let syncedFingerprints = {},
+        multiSelectMode = false,
+        selectedIds = new Set(),
+        filterErrorsOnly = false,
+        filterHideDeprecated = false,
+        filterChangedOnly = false,
+        filterMethod = "",
+        pendingTargetsKey = "",
+        targetsKey = "",
+        debugHistory = [],
+        debugRequestSnapshot = null;
+      let uiPrefs = {
+        showDetailPanel: true,
+        showErrorBanner: true,
+      };
       let savedUiPrefs = { ...uiPrefs };
       function normalizeUiPrefs(raw) {
-        return {
+        const h = Number(raw?.treeHeightPx);
+        const prefs = {
           showDetailPanel: raw?.showDetailPanel !== false,
           showErrorBanner: raw?.showErrorBanner !== false,
         };
+        if (Number.isFinite(h) && h >= 120 && h <= 1200) {
+          prefs.treeHeightPx = Math.round(h);
+        }
+        return prefs;
       }
       function applyUiPrefs(raw, persistSaved = false) {
         uiPrefs = normalizeUiPrefs(raw);
@@ -1352,7 +1782,64 @@
           "detail-hidden",
           !uiPrefs.showDetailPanel,
         );
+        if (uiPrefs.showDetailPanel && uiPrefs.treeHeightPx) {
+          $("list").style.height = `${uiPrefs.treeHeightPx}px`;
+          $("list").style.maxHeight = "none";
+        } else {
+          $("list").style.height = "";
+          $("list").style.maxHeight = "";
+        }
         diagnostics(result || {});
+      }
+      function endpointChangeState(e) {
+        if (!e || !e.fingerprint) return "";
+        const opId = e.operation?.operationId;
+        if (!opId || !Object.keys(syncedFingerprints).length) return "";
+        const prev = syncedFingerprints[opId];
+        if (!prev) return "new";
+        return prev !== e.fingerprint ? "changed" : "";
+      }
+      function methodClass(method) {
+        return `verb verb-${String(method || "get").toLowerCase()}`;
+      }
+      function updateDetailHeader(e) {
+        const header = $("detail-header");
+        if (!e) {
+          header.classList.add("hidden");
+          return;
+        }
+        header.classList.remove("hidden");
+        const verb = $("detail-method");
+        verb.textContent = e.method;
+        verb.className = methodClass(e.method);
+        $("detail-route").textContent = e.path;
+        $("detail-route").title = `${e.method} ${e.path}`;
+        const badge = $("detail-change");
+        const state = endpointChangeState(e);
+        if (state) {
+          badge.textContent = state === "new" ? "新" : "改";
+          badge.className =
+            state === "new" ? "change-badge is-new" : "change-badge";
+        } else {
+          badge.className = "change-badge hidden";
+        }
+      }
+      function updateMultiSelectBar() {
+        $("multi-select-toggle").setAttribute(
+          "aria-pressed",
+          String(multiSelectMode),
+        );
+        $("multi-select-bar").classList.toggle("hidden", !multiSelectMode);
+        $("multi-select-count").textContent = `已选 ${selectedIds.size} 个`;
+      }
+      function hasActiveFilters() {
+        return Boolean(
+          treeSearch ||
+          filterErrorsOnly ||
+          filterHideDeprecated ||
+          filterChangedOnly ||
+          filterMethod,
+        );
       }
       const text = (tag, value, cls) => {
         const n = document.createElement(tag);
@@ -1375,6 +1862,7 @@
         pendingConfirm = {
           id: v.confirmId,
           action: v.action || "upload",
+          operationId: v.action === "debug" ? pendingDebugOperationId : null,
         };
         $("confirm-title").textContent = v.title || "请确认操作";
         $("confirm-body").textContent = v.body || "";
@@ -1449,10 +1937,17 @@
           }
           if (!cached) pendingFocus = null;
         } else {
+          updateDetailHeader(null);
           $("json").textContent = "";
           $("spec-schemas").replaceChildren();
           $("debug-params").replaceChildren();
           $("debug-params").classList.add("hidden");
+          $("method").value = "GET";
+          $("url").value = "";
+          $("headers").value = "{}";
+          $("body").value = "";
+          $("response").textContent = "尚未发送请求";
+          $("debug-module").textContent = "";
           $("model").replaceChildren(
             text("p", "当前范围未识别到接口。", "hint"),
           );
@@ -1629,6 +2124,7 @@
       function checkContext() {
         // 宿主可能在切换项目时丢弃旧窗口的排队事件，探测不能永久卡在等待回复。
         if (contextId !== null && Date.now() - contextSentAt < 3000) return;
+        if (contextId !== null) pendingChunks.delete(contextId);
         contextId = ++requestSequence;
         contextSentAt = Date.now();
         openidea.postMessage(
@@ -1690,6 +2186,7 @@
         pendingChunks.clear();
         pendingId = null;
         pendingAction = null;
+        pendingDebugOperationId = null;
         lastConfirmedAction = null;
         clearConfirm();
         lock(false);
@@ -1706,6 +2203,15 @@
         moduleListMessage = "";
         moduleDrafts = new Map();
         lastRemoteProjectId = "";
+        syncedFingerprints = {};
+        selectedIds.clear();
+        debugHistory = [];
+        debugRequestSnapshot = null;
+        pendingTargetsKey = "";
+        targetsKey = "";
+        renderDebugHistory();
+        updateMultiSelectBar();
+        updateDetailHeader(null);
         $("project-filter").value = "";
         result = null;
         scannedAtMs = null;
@@ -1784,15 +2290,22 @@
         viewList(false);
         renderModuleRows();
         if (result) {
-          const index = result.endpoints.findIndex(
-            (e) => "endpoint:" + e.operation.operationId === activeKey,
-          );
-          show(index < 0 ? 0 : index);
+          const idx =
+            Number.isInteger(saved.activeEndpointIndex) &&
+            saved.activeEndpointIndex >= 0 &&
+            saved.activeEndpointIndex < result.endpoints.length
+              ? saved.activeEndpointIndex
+              : 0;
+          show(idx);
           diagnostics(result);
           for (const id of ["method", "url", "headers", "body"])
             $(id).value = saved.fields[id];
+          $("response").textContent = saved.response;
+          renderDebugParams(result.endpoints[idx]);
+          if (saved.activeKey) activateNode(saved.activeKey);
+        } else {
+          $("response").textContent = saved.response;
         }
-        $("response").textContent = saved.response;
         document.querySelector(`[data-tab="${saved.tab}"]`).click();
         $("settings").classList.toggle("hidden", !saved.settingsOpen);
         $("settings-toggle").setAttribute(
@@ -1895,6 +2408,12 @@
         return compress(root);
       }
       function matches(e, search) {
+        if (filterErrorsOnly && !e.warnings?.length) return false;
+        if (filterHideDeprecated && e.operation.deprecated) return false;
+        if (filterChangedOnly && !endpointChangeState(e)) return false;
+        if (filterMethod && e.method.toUpperCase() !== filterMethod)
+          return false;
+        if (!search) return true;
         const id = endpointIdentity(e);
         return `${id.module} ${id.modulePath} ${id.packageName} ${id.controller} ${id.controllerName} ${e.method} ${e.path} ${e.operation.summary} ${e.handler}`
           .toLowerCase()
@@ -1974,7 +2493,7 @@
         );
         menuVisibleTarget =
           n.kind !== "endpoint" &&
-          treeSearch &&
+          hasActiveFilters() &&
           n.visible &&
           n.visible.length > 0 &&
           n.visible.length < n.indices.length
@@ -1987,7 +2506,14 @@
             .querySelector(`[data-action="${act}"]`)
             ?.classList.toggle("hidden", !menuVisibleTarget);
         }
-        for (const act of ["copy-path", "copy-curl", "navigate"]) {
+        for (const act of [
+          "copy-path",
+          "copy-curl",
+          "copy-http",
+          "copy-ts",
+          "copy-md",
+          "navigate",
+        ]) {
           menu
             .querySelector(`[data-action="${act}"]`)
             ?.classList.toggle("hidden", menuSingleEndpoint === null);
@@ -2041,7 +2567,16 @@
             singleIndex = menuSingleEndpoint,
             action = item.dataset.action;
           closeMenu(true);
-          if (action === "upload" || action === "yaml" || action === "json") {
+          if (
+            [
+              "upload",
+              "yaml",
+              "json",
+              "http",
+              "markdown",
+              "typescript",
+            ].includes(action)
+          ) {
             send({
               op: action === "upload" ? "upload" : "export",
               scope: "project",
@@ -2067,6 +2602,24 @@
             });
           } else if (action === "copy-curl" && singleIndex !== null) {
             copyCurlFor(singleIndex);
+          } else if (action === "copy-http" && singleIndex !== null) {
+            send({
+              op: "copy",
+              text: buildHttpSnippet(result.endpoints[singleIndex]),
+              label: ".http 请求",
+            });
+          } else if (action === "copy-ts" && singleIndex !== null) {
+            send({
+              op: "copy",
+              text: buildTypeScriptSnippet(result.endpoints[singleIndex]),
+              label: "TypeScript 类型",
+            });
+          } else if (action === "copy-md" && singleIndex !== null) {
+            send({
+              op: "copy",
+              text: buildMarkdownSnippet(result.endpoints[singleIndex]),
+              label: "Markdown 文档",
+            });
           } else if (action === "navigate" && singleIndex !== null) {
             send({
               op: "navigate",
@@ -2140,11 +2693,37 @@
             `预览 ${e.method} ${e.path} ${e.operation.summary || e.handler}`,
           );
           button.onclick = () => show(n.index);
-          name.append(text("span", "", "tree-spacer"), button);
+          if (multiSelectMode) {
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "tree-check";
+            const opId = e.operation.operationId;
+            cb.checked = selectedIds.has(opId);
+            cb.setAttribute("aria-label", `勾选 ${e.method} ${e.path}`);
+            cb.onclick = (ev) => {
+              ev.stopPropagation();
+              if (cb.checked) selectedIds.add(opId);
+              else selectedIds.delete(opId);
+              updateMultiSelectBar();
+            };
+            name.append(cb, button);
+          } else {
+            name.append(text("span", "", "tree-spacer"), button);
+          }
+          const change = endpointChangeState(e);
+          if (change) {
+            name.append(
+              text(
+                "span",
+                change === "new" ? "新" : "改",
+                change === "new" ? "change-badge is-new" : "change-badge",
+              ),
+            );
+          }
           const path = text("button", "", "tree-path");
           path.title = `${e.method} ${e.path}`;
           path.append(
-            text("span", e.method, "verb"),
+            text("span", e.method, methodClass(e.method)),
             text("span", e.path, "route"),
           );
           path.onclick = () => show(n.index);
@@ -2154,7 +2733,7 @@
         const details = document.createElement("details");
         details.className = "api-tree-node";
         details.dataset.nodeKey = n.key;
-        details.open = search ? true : expanded.has(n.key);
+        details.open = hasActiveFilters() ? true : expanded.has(n.key);
         const summary = document.createElement("summary");
         summary.className = "api-tree-row group-row";
         summary.style.setProperty("--tree-depth", Math.min(depth, 5));
@@ -2164,13 +2743,35 @@
         const name = text("span", "", "tree-name");
         const chevron = text("span", "›", "tree-chevron");
         chevron.setAttribute("aria-hidden", "true");
+        name.append(chevron);
+        if (multiSelectMode) {
+          const groupIds = (n.visible || n.indices).map(
+            (i) => result.endpoints[i].operation.operationId,
+          );
+          const checkedCount = groupIds.filter((id) =>
+            selectedIds.has(id),
+          ).length;
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "tree-check";
+          cb.checked = groupIds.length > 0 && checkedCount === groupIds.length;
+          cb.indeterminate = checkedCount > 0 && checkedCount < groupIds.length;
+          cb.setAttribute("aria-label", `勾选分组 ${n.label}`);
+          cb.onclick = (ev) => {
+            ev.stopPropagation();
+            if (cb.checked) for (const id of groupIds) selectedIds.add(id);
+            else for (const id of groupIds) selectedIds.delete(id);
+            updateMultiSelectBar();
+            viewList(false);
+          };
+          name.append(cb);
+        }
         name.append(
-          chevron,
           folderIcon(n.kind),
           text("span", n.label, "tree-label"),
           text(
             "span",
-            search && n.visible.length !== n.indices.length
+            hasActiveFilters() && n.visible.length !== n.indices.length
               ? `(${n.visible.length}/${n.indices.length})`
               : `(${n.indices.length})`,
             "tree-count",
@@ -2221,7 +2822,8 @@
       function counts(matched) {
         const count = result?.endpoints.length || 0;
         $("count").textContent =
-          `${count} 个接口` + (treeSearch ? `，匹配 ${matched ?? 0}` : "");
+          `${count} 个接口` +
+          (hasActiveFilters() ? `，匹配 ${matched ?? 0}` : "");
       }
       $("expand-all").onclick = () => {
         if (!result) return;
@@ -2624,12 +3226,39 @@
               const qIdx = urlVal.indexOf("?");
               const beforeQuery = qIdx >= 0 ? urlVal.slice(0, qIdx) : urlVal;
               const querySuffix = qIdx >= 0 ? urlVal.slice(qIdx) : "";
-              const basePrefix = beforeQuery.endsWith(lastRenderedPath)
-                ? beforeQuery.slice(
-                    0,
-                    beforeQuery.length - lastRenderedPath.length,
-                  )
-                : debugBase(e).replace(/\/$/, "");
+              let basePrefix;
+              if (beforeQuery.endsWith(lastRenderedPath)) {
+                basePrefix = beforeQuery.slice(
+                  0,
+                  beforeQuery.length - lastRenderedPath.length,
+                );
+              } else {
+                const matched = beforeQuery.match(pathPattern);
+                basePrefix = matched
+                  ? beforeQuery.slice(0, matched.index)
+                  : debugBase(e).replace(/\/$/, "");
+                if (matched) {
+                  let rendered = e.path;
+                  for (let i = 0; i < pathParamNames.length; i++) {
+                    const pName = pathParamNames[i];
+                    if (pathInputs.has(pName)) {
+                      const val = pathInputs.get(pName).value.trim();
+                      rendered = rendered.replaceAll(
+                        `{${pName}}`,
+                        val ? encodeURIComponent(val) : `{${pName}}`,
+                      );
+                    } else if (matched[i + 1]) {
+                      rendered = rendered.replaceAll(
+                        `{${pName}}`,
+                        matched[i + 1],
+                      );
+                    }
+                  }
+                  lastRenderedPath = rendered;
+                  $("url").value = basePrefix + lastRenderedPath + querySuffix;
+                  return;
+                }
+              }
               lastRenderedPath = computePath();
               $("url").value = basePrefix + lastRenderedPath + querySuffix;
             });
@@ -2703,19 +3332,36 @@
           activeEndpointIndex !== null &&
           result.endpoints[activeEndpointIndex]
         ) {
-          const prevId =
-            result.endpoints[activeEndpointIndex].operation.operationId;
+          const prevEndpoint = result.endpoints[activeEndpointIndex];
+          const prevId = prevEndpoint.operation.operationId;
           if (!resetDraft && prevId !== nextId) {
-            debugDrafts.set(prevId, {
-              method: $("method").value,
-              url: $("url").value,
-              headers: $("headers").value,
-              body: $("body").value,
-              response: $("response").textContent,
-            });
+            const defaults = buildEndpointDefaults(prevEndpoint);
+            const curMethod = $("method").value;
+            const curUrl = $("url").value;
+            const curHeaders = $("headers").value;
+            const curBody = $("body").value;
+            const curResponse = $("response").textContent;
+            const modified =
+              curMethod !== defaults.method ||
+              curUrl !== defaults.url ||
+              curHeaders !== defaults.headers ||
+              curBody !== defaults.body ||
+              curResponse !== "尚未发送请求";
+            if (modified) {
+              debugDrafts.set(prevId, {
+                method: curMethod,
+                url: curUrl,
+                headers: curHeaders,
+                body: curBody,
+                response: curResponse,
+              });
+            } else {
+              debugDrafts.delete(prevId);
+            }
           }
         }
         activeEndpointIndex = i;
+        updateDetailHeader(e);
         renderDebugSettings(e);
         activateNode("endpoint:" + nextId);
         $("json").textContent = JSON.stringify(e.operation, null, 2);
@@ -2915,6 +3561,9 @@
         $("private_api_url").value = v.config.private_api_url || "";
         config = v.config;
         configDirty = false;
+        if (v.syncedFingerprints && typeof v.syncedFingerprints === "object") {
+          syncedFingerprints = v.syncedFingerprints;
+        }
         if (v.uiPrefs !== undefined) applyUiPrefs(v.uiPrefs, true);
         for (const [k, val] of Object.entries(config)) {
           if ($(k) && !["base_url", "global_headers"].includes(k))
@@ -2958,9 +3607,190 @@
       function projectDebugBase() {
         return result?.detected_url || "http://localhost:8080";
       }
+      function renderDebugEnvs() {
+        const sel = $("debug-env-select");
+        if (!sel) return;
+        const envs = Array.isArray(config.debug_envs) ? config.debug_envs : [];
+        sel.replaceChildren();
+        const def = text("option", "模块默认设置");
+        def.value = "";
+        sel.append(def);
+        for (const env of envs) {
+          const opt = text("option", env.name);
+          opt.value = env.name;
+          sel.append(opt);
+        }
+        sel.value = envs.some((x) => x.name === config.active_debug_env)
+          ? config.active_debug_env
+          : "";
+        $("delete-debug-env").classList.toggle("hidden", !sel.value);
+      }
+      function renderDebugHistory() {
+        const sel = $("debug-history");
+        if (!sel) return;
+        sel.replaceChildren();
+        const head = text("option", `最近调试记录（${debugHistory.length}）`);
+        head.value = "";
+        sel.append(head);
+        for (let i = 0; i < debugHistory.length; i++) {
+          const item = debugHistory[i];
+          const opt = text(
+            "option",
+            `${item.method} ${item.url} · HTTP ${item.status}`,
+          );
+          opt.value = String(i);
+          sel.append(opt);
+        }
+      }
+      function validateJsonField(textareaId, hintId) {
+        const raw = $(textareaId).value.trim();
+        const hint = $(hintId);
+        if (!raw) {
+          $(textareaId).classList.remove("json-invalid");
+          hint.classList.add("hidden");
+          hint.textContent = "";
+          return true;
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          if (
+            textareaId === "headers" &&
+            (!parsed || Array.isArray(parsed) || typeof parsed !== "object")
+          ) {
+            throw Error("请求头必须是 JSON 对象");
+          }
+          $(textareaId).classList.remove("json-invalid");
+          hint.classList.add("hidden");
+          hint.textContent = "";
+          return true;
+        } catch (err) {
+          $(textareaId).classList.add("json-invalid");
+          hint.classList.remove("hidden");
+          hint.textContent = `JSON 语法错误：${err.message}`;
+          return false;
+        }
+      }
+      function collectEndpointSchemas(e) {
+        const schemas = result?.document?.components?.schemas || {};
+        const collected = new Map(),
+          queue = [];
+        const walk = (node) => {
+          if (!node || typeof node !== "object") return;
+          if (Array.isArray(node)) {
+            for (const item of node) walk(item);
+            return;
+          }
+          if (
+            typeof node.$ref === "string" &&
+            node.$ref.startsWith("#/components/schemas/")
+          ) {
+            const name = node.$ref.slice("#/components/schemas/".length);
+            if (!collected.has(name) && schemas[name]) {
+              collected.set(name, schemas[name]);
+              queue.push(schemas[name]);
+            }
+          }
+          for (const val of Object.values(node)) walk(val);
+        };
+        walk(e.operation);
+        while (queue.length) walk(queue.shift());
+        return collected;
+      }
+      function buildHttpSnippet(e) {
+        const defaults = buildEndpointDefaults(e);
+        const lines = [
+          `### ${e.operation.summary || e.handler}`,
+          `${defaults.method} ${defaults.url}`,
+        ];
+        for (const [k, v] of Object.entries(defaults.headersObj || {}))
+          lines.push(`${k}: ${v}`);
+        if (defaults.body) lines.push("", defaults.body);
+        return lines.join("\n");
+      }
+      function tsIdentJs(raw) {
+        const s = String(raw || "").replace(/[^A-Za-z0-9_$]/g, "_");
+        return !s || /^\d/.test(s) ? "_" + s : s;
+      }
+      function tsTypeJs(schema) {
+        if (!schema || typeof schema !== "object") return "unknown";
+        const nullable = schema.nullable === true;
+        let base;
+        if (schema.$ref) base = tsIdentJs(schema.$ref.split("/").pop());
+        else if (Array.isArray(schema.allOf))
+          base = schema.allOf.map(tsTypeJs).join(" & ") || "unknown";
+        else if (Array.isArray(schema.enum) && schema.enum.length)
+          base = schema.enum
+            .map((v) => (typeof v === "string" ? JSON.stringify(v) : String(v)))
+            .join(" | ");
+        else if (schema.type === "string") base = "string";
+        else if (schema.type === "integer" || schema.type === "number")
+          base = "number";
+        else if (schema.type === "boolean") base = "boolean";
+        else if (schema.type === "array") {
+          const inner = tsTypeJs(schema.items);
+          base =
+            inner.includes("|") || inner.includes("&")
+              ? `Array<${inner}>`
+              : `${inner}[]`;
+        } else if (
+          schema.additionalProperties &&
+          typeof schema.additionalProperties === "object"
+        ) {
+          base = `Record<string, ${tsTypeJs(schema.additionalProperties)}>`;
+        } else base = "Record<string, unknown>";
+        return nullable && !base.endsWith("| null") ? `${base} | null` : base;
+      }
+      function buildTypeScriptSnippet(e) {
+        const collected = collectEndpointSchemas(e);
+        const blocks = [];
+        for (const [rawName, schema] of collected.entries()) {
+          const name = tsIdentJs(rawName);
+          if (schema.properties && typeof schema.properties === "object") {
+            const req = new Set(schema.required || []);
+            const lines = [];
+            if (schema.description)
+              lines.push(
+                `/** ${schema.description.replaceAll("*/", "* /")} */`,
+              );
+            lines.push(`export interface ${name} {`);
+            for (const [k, v] of Object.entries(schema.properties)) {
+              const key = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+                ? k
+                : JSON.stringify(k);
+              lines.push(`  ${key}${req.has(k) ? "" : "?"}: ${tsTypeJs(v)};`);
+            }
+            lines.push("}");
+            blocks.push(lines.join("\n"));
+          } else {
+            blocks.push(`export type ${name} = ${tsTypeJs(schema)};`);
+          }
+        }
+        return blocks.join("\n\n") || `// ${e.method} ${e.path} 无关联数据模型`;
+      }
+      function buildMarkdownSnippet(e) {
+        const lines = [
+          `## ${e.method} \`${e.path}\`${e.operation.deprecated ? " ~~已废弃~~" : ""}`,
+        ];
+        if (e.operation.summary) lines.push("", e.operation.summary);
+        if (e.operation.description) lines.push("", e.operation.description);
+        if (e.operation.parameters?.length) {
+          lines.push(
+            "",
+            "| 名称 | 位置 | 类型 | 必填 | 说明 |",
+            "| --- | --- | --- | --- | --- |",
+          );
+          for (const p of e.operation.parameters) {
+            lines.push(
+              `| \`${p.name}\` | \`${p.in}\` | \`${schemaLabel(p.schema)}\` | ${p.required ? "是" : "否"} | ${String(p.description || "").replaceAll("|", "\\|")} |`,
+            );
+          }
+        }
+        return lines.join("\n");
+      }
       function renderDebugSettings(e) {
         $("debug-module").textContent =
           `当前模块：${e.module_path || "根项目"} · 项目自动地址：${projectDebugBase()}`;
+        renderDebugEnvs();
         $("url-mode").value = manualBase(e) ? "manual" : "auto";
         $("base_url").readOnly = !manualBase(e);
         $("base_url").value = debugBase(e);
@@ -3623,6 +4453,15 @@
             targetInput.focus();
             return;
           }
+          pendingDebugOperationId =
+            result?.endpoints[activeEndpointIndex]?.operation?.operationId ??
+            null;
+          debugRequestSnapshot = {
+            method: $("method").value,
+            url: $("url").value,
+            headers: $("headers").value,
+            body: $("body").value,
+          };
           send({
             op: "debug",
             url: $("url").value,
@@ -3654,8 +4493,18 @@
         if (v.op === "focus-endpoint") {
           if (v.projectRoot && projectRoot && v.projectRoot !== projectRoot)
             return;
-          if (!applyFocus(v.operationId, v.tab)) {
+          if (pendingConfirm || !applyFocus(v.operationId, v.tab)) {
             pendingFocus = { operationId: v.operationId, tab: v.tab || null };
+          }
+          if (v.projectRoot && v.projectRoot === projectRoot && v.operationId) {
+            openidea.postMessage(
+              JSON.stringify({
+                op: "focus-ack",
+                projectRoot,
+                clientId,
+                operationId: v.operationId,
+              }),
+            );
           }
           return;
         }
@@ -3684,6 +4533,7 @@
             status("侧栏消息分片格式无效，请重试", true);
             return;
           }
+          if (contextReply) contextSentAt = Date.now();
           let entry = pendingChunks.get(v.requestId);
           if (!entry || entry.total !== total) {
             entry = { total, parts: new Array(total), received: 0 };
@@ -3707,7 +4557,11 @@
             status("侧栏消息分片解析失败，请重试", true);
             return;
           }
-          if (assembled && assembled.op === "chunk") {
+          if (
+            !assembled ||
+            typeof assembled !== "object" ||
+            assembled.op === "chunk"
+          ) {
             if (!contextReply) {
               pendingId = null;
               pendingAction = null;
@@ -3734,6 +4588,15 @@
           else if (v.uiPrefs !== undefined) applyUiPrefs(v.uiPrefs, true);
           if (changed) restoreProject();
           restoreSnapshot(v);
+          if (
+            v.focusOperationId &&
+            !applyFocus(v.focusOperationId, v.focusTab || null)
+          ) {
+            pendingFocus = {
+              operationId: v.focusOperationId,
+              tab: v.focusTab || null,
+            };
+          }
           if (changed && v.message) status(v.message);
         } else if (v.projectRoot !== projectRoot) return;
         if (contextReply) return;
@@ -3759,14 +4622,66 @@
           const before = e && buildEndpointDefaults(e);
           config.module_urls = v.module_urls;
           config.global_headers = v.global_headers;
+          if (Array.isArray(v.debug_envs)) config.debug_envs = v.debug_envs;
+          if (typeof v.active_debug_env === "string")
+            config.active_debug_env = v.active_debug_env;
           if (e) {
             const after = buildEndpointDefaults(e);
             for (const key of ["url", "headers"])
               if ($(key).value === before[key]) $(key).value = after[key];
             renderDebugSettings(e);
             renderDebugParams(e);
+          } else {
+            renderDebugEnvs();
           }
           status("调试设置已保存；已有自定义请求可用重置示例应用新默认值");
+        } else if (v.op === "targets") {
+          const replyKey =
+            (v.server || "").trim() + "|" + (v.projectId || "").trim();
+          pendingTargetsKey = "";
+          if (
+            replyKey !==
+            ($("private_api_url").value.trim() || "https://api.apifox.com") +
+              "|" +
+              $("project_id").value.trim()
+          )
+            return;
+          targetsKey = replyKey;
+          const fillSelect = (id, items, emptyLabel, usePath) => {
+            const sel = $(id);
+            sel.replaceChildren();
+            const def = text("option", emptyLabel);
+            def.value = "";
+            sel.append(def);
+            for (const item of items || []) {
+              const opt = text(
+                "option",
+                usePath
+                  ? item.path
+                  : item.is_main
+                    ? `${item.name}（主分支）`
+                    : item.name,
+              );
+              opt.value = item.id;
+              sel.append(opt);
+            }
+          };
+          fillSelect("branch-select", v.branches, "默认 / 主分支", false);
+          fillSelect(
+            "endpoint-folder-select",
+            v.endpointFolders,
+            "根目录",
+            true,
+          );
+          fillSelect("schema-folder-select", v.schemaFolders, "根目录", true);
+          $("branch-select").value = $("branch").value.trim();
+          $("endpoint-folder-select").value = $("endpoint_folder").value.trim();
+          $("schema-folder-select").value = $("schema_folder").value.trim();
+          const st = $("targets-status");
+          st.classList.remove("hidden");
+          st.textContent = v.notices?.length
+            ? v.notices.join("；")
+            : `已加载 ${(v.branches || []).length} 个分支、${(v.endpointFolders || []).length} 个接口目录、${(v.schemaFolders || []).length} 个模型目录`;
         } else if (v.op === "projects") {
           remoteProjects = v.projects;
           projectsLoaded = true;
@@ -3797,7 +4712,44 @@
           if (v.snapshotError)
             status("扫描完成，但本次结果未持久化：" + v.snapshotError, true);
         } else if (v.op === "response") {
-          $("response").textContent = formatDebugResponse(v.response);
+          const formatted = formatDebugResponse(v.response);
+          const targetOpId = pendingDebugOperationId;
+          pendingDebugOperationId = null;
+          if (debugRequestSnapshot) {
+            debugHistory.unshift({
+              ...debugRequestSnapshot,
+              status: v.response.status,
+              response: formatted,
+            });
+            if (debugHistory.length > 8) debugHistory.length = 8;
+            debugRequestSnapshot = null;
+            renderDebugHistory();
+          }
+          const activeOpId =
+            result?.endpoints[activeEndpointIndex]?.operation?.operationId ??
+            null;
+          if (!targetOpId || targetOpId === activeOpId) {
+            $("response").textContent = formatted;
+          } else {
+            const existing = debugDrafts.get(targetOpId);
+            if (existing) {
+              existing.response = formatted;
+            } else {
+              const targetEndpoint = result?.endpoints.find(
+                (ep) => ep.operation.operationId === targetOpId,
+              );
+              const defaults = targetEndpoint
+                ? buildEndpointDefaults(targetEndpoint)
+                : { method: "GET", url: "", headers: "{}", body: "" };
+              debugDrafts.set(targetOpId, {
+                method: defaults.method,
+                url: defaults.url,
+                headers: defaults.headers,
+                body: defaults.body,
+                response: formatted,
+              });
+            }
+          }
           status(
             `请求完成，HTTP ${v.response.status}${typeof v.response.durationMs === "number" ? `（${v.response.durationMs} ms）` : ""}`,
             v.response.status >= 400,
@@ -3805,6 +4757,9 @@
         } else if (v.op === "confirm-action") {
           showConfirm(v);
         } else if (v.op === "error") {
+          if (action === "debug" || lastConfirmedAction === "debug") {
+            pendingDebugOperationId = null;
+          }
           const effectiveAction =
             action === "confirm-action" ? lastConfirmedAction : action;
           if (action === "save-ui-prefs") {
@@ -3829,6 +4784,19 @@
             renderProjects();
           }
         } else if (v.op === "notice") {
+          if (
+            v.syncedFingerprints &&
+            typeof v.syncedFingerprints === "object"
+          ) {
+            syncedFingerprints = v.syncedFingerprints;
+            viewList(false);
+            if (
+              activeEndpointIndex !== null &&
+              result?.endpoints[activeEndpointIndex]
+            ) {
+              updateDetailHeader(result.endpoints[activeEndpointIndex]);
+            }
+          }
           const effectiveAction =
             action === "confirm-action" ? lastConfirmedAction : action;
           const settled =
@@ -3838,10 +4806,265 @@
           if (settled) revealStatus();
         }
       }
+      // 筛选芯片、方法下拉、多选与批量操作
+      for (const [id, setter] of [
+        ["filter-errors", (v) => (filterErrorsOnly = v)],
+        ["filter-hide-deprecated", (v) => (filterHideDeprecated = v)],
+        ["filter-changed", (v) => (filterChangedOnly = v)],
+      ]) {
+        $(id).onclick = () => {
+          const next = $(id).getAttribute("aria-pressed") !== "true";
+          $(id).setAttribute("aria-pressed", String(next));
+          setter(next);
+          viewList();
+        };
+      }
+      $("filter-method").onchange = () => {
+        filterMethod = $("filter-method").value;
+        viewList();
+      };
+      $("multi-select-toggle").onclick = () => {
+        multiSelectMode = !multiSelectMode;
+        updateMultiSelectBar();
+        viewList(false);
+      };
+      $("batch-clear").onclick = () => {
+        selectedIds.clear();
+        updateMultiSelectBar();
+        viewList(false);
+      };
+      $("batch-upload").onclick = () => {
+        if (busy || !selectedIds.size)
+          return status("请先勾选要上传的接口", true);
+        send({ op: "upload", scope: "project", selected: [...selectedIds] });
+      };
+      $("batch-upload-changed").onclick = () => {
+        if (busy || !result) return;
+        const changedIds = result.endpoints
+          .filter((e) => endpointChangeState(e))
+          .map((e) => e.operation.operationId);
+        if (!changedIds.length) return status("当前没有新增或变更的接口");
+        send({ op: "upload", scope: "project", selected: changedIds });
+      };
+      $("batch-export-yaml").onclick = () => {
+        if (busy || !selectedIds.size)
+          return status("请先勾选要导出的接口", true);
+        send({
+          op: "export",
+          scope: "project",
+          format: "yaml",
+          selected: [...selectedIds],
+        });
+      };
+      $("batch-export-http").onclick = () => {
+        if (busy || !selectedIds.size)
+          return status("请先勾选要导出的接口", true);
+        send({
+          op: "export",
+          scope: "project",
+          format: "http",
+          selected: [...selectedIds],
+        });
+      };
+      // 吸顶详情操作栏
+      $("header-copy-path").onclick = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        if (!e || busy) return;
+        send({ op: "copy", text: e.path, label: "接口路径" });
+      };
+      $("header-copy-http").onclick = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        if (!e || busy) return;
+        send({ op: "copy", text: buildHttpSnippet(e), label: ".http 请求" });
+      };
+      $("header-copy-ts").onclick = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        if (!e || busy) return;
+        send({
+          op: "copy",
+          text: buildTypeScriptSnippet(e),
+          label: "TypeScript 类型",
+        });
+      };
+      $("header-sync").onclick = () => $("sync-current").click();
+      $("header-locate").onclick = () => $("locate-current").click();
+      // 可拖拽分隔条（支持鼠标与键盘）
+      const saveTreeHeight = (px) => {
+        const h = Math.max(120, Math.min(640, Math.round(px)));
+        $("list").style.height = `${h}px`;
+        $("list").style.maxHeight = "none";
+        uiPrefs.treeHeightPx = h;
+        send({
+          op: "save-ui-prefs",
+          uiPrefs: normalizeUiPrefs(uiPrefs),
+        });
+      };
+      $("split-resizer").addEventListener("pointerdown", (ev) => {
+        if (busy) return;
+        ev.preventDefault();
+        const startY = ev.clientY;
+        const startH = $("list").getBoundingClientRect().height || 240;
+        const onMove = (m) => {
+          const next = Math.max(
+            120,
+            Math.min(640, Math.round(startH + m.clientY - startY)),
+          );
+          $("list").style.height = `${next}px`;
+          $("list").style.maxHeight = "none";
+        };
+        const onUp = (m) => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          saveTreeHeight(startH + m.clientY - startY);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+      $("split-resizer").addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+        ev.preventDefault();
+        const cur =
+          uiPrefs.treeHeightPx ||
+          $("list").getBoundingClientRect().height ||
+          240;
+        saveTreeHeight(cur + (ev.key === "ArrowDown" ? 24 : -24));
+      });
+      // 在线目录与分支选择
+      $("load-targets").onclick = () => {
+        if (busy) return;
+        const privateApiUrl = $("private_api_url").value.trim();
+        const projectId = $("project_id").value.trim();
+        const branchRaw = $("branch").value.trim();
+        pendingTargetsKey =
+          (privateApiUrl || "https://api.apifox.com") + "|" + projectId;
+        send({
+          op: "list-targets",
+          private_api_url: privateApiUrl,
+          project_id: projectId,
+          branch: /^\d+$/.test(branchRaw) ? Number(branchRaw) : null,
+        });
+      };
+      for (const [selId, inputId] of [
+        ["branch-select", "branch"],
+        ["endpoint-folder-select", "endpoint_folder"],
+        ["schema-folder-select", "schema_folder"],
+      ]) {
+        $(selId).onchange = () => {
+          $(inputId).value = $(selId).value;
+          configDirty = true;
+        };
+      }
+      // 调试区环境预设、JSON 校验/格式化、复制响应与历史
+      $("debug-env-select").onchange = () => {
+        const name = $("debug-env-select").value;
+        config.active_debug_env = name;
+        const env = (config.debug_envs || []).find((x) => x.name === name);
+        $("delete-debug-env").classList.toggle("hidden", !env);
+        if (env) {
+          $("debug-env-name").value = env.name;
+          $("url-mode").value = env.base_url ? "manual" : "auto";
+          $("base_url").readOnly = !env.base_url;
+          $("base_url").value = env.base_url || projectDebugBase();
+          $("global_headers").value = env.global_headers || "";
+          const e = result?.endpoints[activeEndpointIndex];
+          if (e) {
+            const qIdx = $("url").value.indexOf("?");
+            const query = qIdx >= 0 ? $("url").value.slice(qIdx) : "";
+            const base = (env.base_url || projectDebugBase()).replace(
+              /\/$/,
+              "",
+            );
+            $("url").value = base + e.path + query;
+            if (env.global_headers) $("headers").value = env.global_headers;
+            renderDebugParams(e);
+          }
+        }
+      };
+      $("save-debug-env").onclick = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        const name = $("debug-env-name").value.trim();
+        if (!name) return status("请输入环境名称", true);
+        const base =
+          $("url-mode").value === "manual" ? $("base_url").value.trim() : "";
+        const headers = $("global_headers").value.trim();
+        const nextEnvs = [
+          ...(config.debug_envs || []).filter((x) => x.name !== name),
+          { name, base_url: base, global_headers: headers },
+        ];
+        send({
+          op: "save-debug",
+          modulePath: e?.module_path || "",
+          baseUrl: base,
+          headers,
+          debug_envs: nextEnvs,
+          active_debug_env: name,
+        });
+      };
+      $("delete-debug-env").onclick = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        const name = $("debug-env-select").value;
+        if (!name) return;
+        const nextEnvs = (config.debug_envs || []).filter(
+          (x) => x.name !== name,
+        );
+        send({
+          op: "save-debug",
+          modulePath: e?.module_path || "",
+          baseUrl:
+            $("url-mode").value === "manual" ? $("base_url").value.trim() : "",
+          headers: $("global_headers").value.trim(),
+          debug_envs: nextEnvs,
+          active_debug_env: "",
+        });
+      };
+      $("headers").addEventListener("input", () =>
+        validateJsonField("headers", "headers-hint"),
+      );
+      $("body").addEventListener("input", () =>
+        validateJsonField("body", "body-hint"),
+      );
+      $("format-debug-json").onclick = () => {
+        const okH = validateJsonField("headers", "headers-hint");
+        const okB = validateJsonField("body", "body-hint");
+        if (okH && $("headers").value.trim()) {
+          $("headers").value = JSON.stringify(
+            JSON.parse($("headers").value),
+            null,
+            2,
+          );
+        }
+        if (okB && $("body").value.trim()) {
+          $("body").value = JSON.stringify(
+            JSON.parse($("body").value),
+            null,
+            2,
+          );
+        }
+        if (okH && okB) status("JSON 已格式化");
+      };
+      $("copy-response").onclick = () => {
+        const text = $("response").textContent;
+        if (!text || text === "尚未发送请求" || busy) return;
+        send({ op: "copy", text, label: "响应内容" });
+      };
+      $("debug-history").onchange = () => {
+        const idx = $("debug-history").value;
+        if (idx === "") return;
+        const item = debugHistory[Number(idx)];
+        if (!item) return;
+        $("method").value = item.method;
+        $("url").value = item.url;
+        $("headers").value = item.headers;
+        $("body").value = item.body;
+        $("response").textContent = item.response;
+        $("debug-history").value = "";
+        status("已恢复历史调试请求");
+      };
       $("confirm-ok").onclick = () => {
         if (!pendingConfirm || busy) return;
-        const { id, action } = pendingConfirm;
+        const { id, action, operationId } = pendingConfirm;
         lastConfirmedAction = action;
+        if (action === "debug") pendingDebugOperationId = operationId ?? null;
         clearConfirm();
         status(
           action === "upload"
@@ -3854,12 +5077,31 @@
       };
       $("confirm-cancel").onclick = () => {
         if (!pendingConfirm || busy) return;
-        const { id, action } = pendingConfirm;
-        lastConfirmedAction = action;
+        const { id } = pendingConfirm;
+        lastConfirmedAction = null;
+        pendingDebugOperationId = null;
         clearConfirm();
         send({ op: "confirm-action", confirmId: id, accepted: false });
       };
       document.addEventListener("keydown", (e) => {
+        if (e.key === "Tab" && pendingConfirm && !busy) {
+          const ok = $("confirm-ok");
+          const cancel = $("confirm-cancel");
+          if (e.shiftKey && document.activeElement === ok) {
+            e.preventDefault();
+            cancel.focus();
+          } else if (!e.shiftKey && document.activeElement === cancel) {
+            e.preventDefault();
+            ok.focus();
+          } else if (
+            document.activeElement !== ok &&
+            document.activeElement !== cancel
+          ) {
+            e.preventDefault();
+            ok.focus();
+          }
+          return;
+        }
         if (
           e.key === "Escape" &&
           pendingConfirm &&

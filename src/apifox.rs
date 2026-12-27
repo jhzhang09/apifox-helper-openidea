@@ -60,6 +60,16 @@ impl ModuleTarget {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DebugEnv {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub global_headers: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -80,6 +90,10 @@ pub struct Config {
     pub module_settings: std::collections::BTreeMap<String, ModuleTarget>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub global_headers: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debug_envs: Vec<DebugEnv>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_debug_env: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -98,6 +112,8 @@ impl Default for Config {
             module_urls: Default::default(),
             module_settings: Default::default(),
             global_headers: String::new(),
+            debug_envs: Vec::new(),
+            active_debug_env: String::new(),
         }
     }
 }
@@ -111,7 +127,8 @@ impl Config {
         let address =
             url::Url::parse(raw).map_err(|_| Error::Invalid("私有化 API 地址无效".into()))?;
         if !raw.starts_with("https://")
-            || raw.contains(['\\', '\r', '\n', '\t'])
+            || raw.contains('\\')
+            || raw.chars().any(char::is_control)
             || address.host().is_none()
             || !address.username().is_empty()
             || address.password().is_some()
@@ -119,6 +136,14 @@ impl Config {
             || address.fragment().is_some()
         {
             return Err("请输入 HTTPS API 根地址，不含账号、密码、查询参数或片段".into());
+        }
+        if address
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("api.apifox.com"))
+        {
+            return Err(
+                "公网 Apifox（api.apifox.com）请留空私有化 API 地址，以使用 apifox_token".into(),
+            );
         }
         Ok(address.as_str().trim_end_matches('/').into())
     }
@@ -407,6 +432,174 @@ pub fn list_modules(config: &Config) -> Result<Vec<RemoteModule>, Error> {
     parse_modules(response.status, &response.text())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteBranch {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_main: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteFolder {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_id: Option<String>,
+}
+
+/// 协议来源：本地官方 ApifoxHelper 2.1.2-262 VerifyRequest.getBranchAndVersionAndModelByProjectId 字节码。
+pub fn branch_list_request(config: &Config) -> Result<HttpRequest, Error> {
+    let base = config.server()?;
+    if config.project_id.is_empty() || !config.project_id.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("请先配置有效的 Apifox 项目 ID，再获取分支列表".into());
+    }
+    Ok(HttpRequest {
+        timeout_ms: Some(30_000),
+        ..HttpRequest::get(&format!(
+            "{base}/api/v1/projects/{}/sprint-branches",
+            config.project_id
+        ))
+        .header("Authorization", &config.authorization())
+        .header("X-Project-Id", &config.project_id)
+        .header("X-Client-Version", "2.7.17")
+        .header("Accept", "application/json")
+    })
+}
+
+pub fn parse_branches(status: u16, body: &str) -> Result<Vec<RemoteBranch>, Error> {
+    let mut branches = std::collections::BTreeMap::new();
+    for item in list_data_for(status, body, "分支", "手动填写分支 ID")? {
+        let id = remote_id(&item["id"]).ok_or("Apifox 分支 ID 格式无效")?;
+        let name = required_name(&item["name"]).ok_or("Apifox 分支名称格式无效")?;
+        let is_main = item.get("isMain").and_then(Value::as_bool) == Some(true)
+            || matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("MAIN" | "DEFAULT")
+            );
+        let branch = RemoteBranch {
+            id: id.clone(),
+            name,
+            is_main,
+        };
+        branches.insert(id, branch);
+    }
+    let mut branches: Vec<RemoteBranch> = branches.into_values().collect();
+    branches.sort_by(|a, b| (!a.is_main, &a.name, &a.id).cmp(&(!b.is_main, &b.name, &b.id)));
+    Ok(branches)
+}
+
+pub fn list_branches(config: &Config) -> Result<Vec<RemoteBranch>, Error> {
+    let request = branch_list_request(config)?;
+    if !host::secret_is_set(config.token_name()) {
+        return Err(format!(
+            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取分支列表",
+            config.token_name()
+        )
+        .into());
+    }
+    let response = host::fetch(&request)?;
+    parse_branches(response.status, &response.text())
+}
+
+/// 协议来源：本地官方 ApifoxHelper 2.1.2-262 VerifyRequest.makeProjectFolderByProjectId / makeProjectSchemaFolderByProjectId 字节码。
+pub fn folder_list_request(config: &Config, schema: bool) -> Result<HttpRequest, Error> {
+    let base = config.server()?;
+    if config.project_id.is_empty() || !config.project_id.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("请先配置有效的 Apifox 项目 ID，再获取目录列表".into());
+    }
+    let path = if schema {
+        "/api/v1/api-schema-folders"
+    } else {
+        "/api/v1/api-detail-folders"
+    };
+    let mut req = HttpRequest {
+        timeout_ms: Some(30_000),
+        ..HttpRequest::get(&format!("{base}{path}"))
+            .header("X-Apifox-Version", "2024-03-28")
+            .header("Authorization", &config.authorization())
+            .header("X-Project-Id", &config.project_id)
+            .header("Accept", "application/json")
+    };
+    if let Some(branch) = config.branch {
+        req = req.header("X-Branch-Id", &branch.to_string());
+    }
+    Ok(req)
+}
+
+pub fn parse_folders(status: u16, body: &str, schema: bool) -> Result<Vec<RemoteFolder>, Error> {
+    let resource = if schema {
+        "模型目录"
+    } else {
+        "接口目录"
+    };
+    let hint = if schema {
+        "手动填写模型目录 ID"
+    } else {
+        "手动填写接口目录 ID"
+    };
+    let mut raw_map =
+        std::collections::BTreeMap::<String, (String, Option<String>, Option<String>)>::new();
+    for item in list_data_for(status, body, resource, hint)? {
+        let Some(id) = remote_id(&item["id"]) else {
+            continue;
+        };
+        let Some(name) = required_name(&item["name"]) else {
+            continue;
+        };
+        let parent_id = item
+            .get("parentId")
+            .and_then(remote_id)
+            .filter(|pid| pid != "0" && pid != &id);
+        let module_id = item.get("moduleId").and_then(remote_id);
+        raw_map.insert(id, (name, parent_id, module_id));
+    }
+    let mut folders = Vec::with_capacity(raw_map.len());
+    for (id, (name, parent_id, module_id)) in &raw_map {
+        let mut parts = vec![name.clone()];
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(id.clone());
+        let mut cur = parent_id.clone();
+        while let Some(pid) = cur {
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+            if let Some((pname, pparent, _)) = raw_map.get(&pid) {
+                parts.push(pname.clone());
+                cur = pparent.clone();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        folders.push(RemoteFolder {
+            id: id.clone(),
+            name: name.clone(),
+            path: parts.join(" / "),
+            parent_id: parent_id.clone(),
+            module_id: module_id.clone(),
+        });
+    }
+    folders.sort_by(|a, b| (&a.path, &a.id).cmp(&(&b.path, &b.id)));
+    Ok(folders)
+}
+
+pub fn list_folders(config: &Config, schema: bool) -> Result<Vec<RemoteFolder>, Error> {
+    let request = folder_list_request(config, schema)?;
+    if !host::secret_is_set(config.token_name()) {
+        return Err(format!(
+            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取目录列表",
+            config.token_name()
+        )
+        .into());
+    }
+    let response = host::fetch(&request)?;
+    parse_folders(response.status, &response.text(), schema)
+}
+
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
         self.server()?;
@@ -438,24 +631,60 @@ impl Config {
         self.validate_headers()
     }
     pub fn validate_headers(&self) -> Result<(), Error> {
-        if !self.global_headers.trim().is_empty() {
-            let parsed: Value = serde_json::from_str(self.global_headers.trim())
-                .map_err(|_| Error::Invalid("公共请求头必须是有效的 JSON 对象".into()))?;
-            let obj = parsed
-                .as_object()
-                .ok_or_else(|| Error::Invalid("公共请求头必须是 JSON 键值对象".into()))?;
-            for (k, v) in obj {
-                let s = v
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string());
-                if k.contains(['\r', '\n']) || s.contains(['\r', '\n']) || s.contains("{{secret:") {
-                    return Err("公共请求头无效，或试图将 Apifox 访问令牌用于接口调试".into());
+        validate_header_json(&self.global_headers, "公共请求头")?;
+        if self.debug_envs.len() > 50 {
+            return Err("调试环境数量超过 50 个上限".into());
+        }
+        for env in &self.debug_envs {
+            let name = env.name.trim();
+            if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+                return Err("调试环境名称无效".into());
+            }
+            let base = env.base_url.trim();
+            if !base.is_empty() {
+                let parsed = url::Url::parse(base)
+                    .map_err(|_| Error::Invalid(format!("调试环境「{name}」的前置 URL 无效")))?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(format!(
+                        "调试环境「{name}」的前置 URL 仅支持无凭据、查询参数和片段的 HTTP(S) 地址"
+                    )
+                    .into());
                 }
             }
+            validate_header_json(&env.global_headers, &format!("调试环境「{name}」请求头"))?;
         }
         Ok(())
     }
+}
+
+fn validate_header_json(raw: &str, label: &str) -> Result<(), Error> {
+    if !raw.trim().is_empty() {
+        let parsed: Value = serde_json::from_str(raw.trim())
+            .map_err(|_| Error::Invalid(format!("{label}必须是有效的 JSON 对象")))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| Error::Invalid(format!("{label}必须是 JSON 键值对象")))?;
+        for (k, v) in obj {
+            let s = v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            if k.chars().any(char::is_control)
+                || s.chars().any(char::is_control)
+                || k.contains("{{secret:")
+                || s.contains("{{secret:")
+            {
+                return Err(format!("{label}无效，或试图将 Apifox 访问令牌用于接口调试").into());
+            }
+        }
+    }
+    Ok(())
 }
 pub fn import_request(config: &Config, document: &Value) -> Result<HttpRequest, Error> {
     config.validate()?;

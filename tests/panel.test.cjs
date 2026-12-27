@@ -2359,3 +2359,541 @@ test("重启恢复界面显示偏好并立即生效", () => {
   assert.equal(p.$("diagnostics").classList.contains("hidden"), true);
   p.dom.window.close();
 });
+
+test("config 下发 focusOperationId 自动定位且 focus-endpoint 回传 focus-ack", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/a",
+        handler: "Api.a",
+        file: "Api.java",
+        line: 1,
+        operation: {
+          operationId: "opA",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "POST",
+        path: "/b",
+        handler: "Api.b",
+        file: "Api.java",
+        line: 2,
+        operation: {
+          operationId: "opB",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.tickContext();
+  const ctxReq = p.rawSent.findLast((m) => m.op === "context");
+  p.receive({
+    op: "config",
+    clientId: ctxReq.clientId,
+    requestId: ctxReq.requestId,
+    projectRoot: "/project",
+    config: {},
+    tokenSet: false,
+    snapshot: {
+      projectRoot: "/project",
+      export: exp,
+      scannedAtMs: Date.now(),
+    },
+    focusOperationId: "opB",
+    focusTab: "debug",
+  });
+  assert.equal(p.$("url").value.endsWith("/b"), true);
+  assert.equal(
+    p.window.document
+      .querySelector('[data-tab="debug"]')
+      .getAttribute("aria-selected"),
+    "true",
+  );
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opA",
+    tab: "spec",
+  });
+  assert.equal(
+    p.rawSent.some((m) => m.op === "focus-ack" && m.operationId === "opA"),
+    true,
+  );
+  p.dom.window.close();
+});
+
+test("A→B→A 切回时按原 activeEndpointIndex 恢复草稿并同步快捷参数框", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/a/{id}",
+        handler: "Api.a",
+        file: "Api.java",
+        line: 1,
+        operation: {
+          operationId: "opA",
+          parameters: [{ name: "id", in: "path", schema: { type: "string" } }],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "GET",
+        path: "/b/{id}",
+        handler: "Api.b",
+        file: "Api.java",
+        line: 2,
+        operation: {
+          operationId: "opB",
+          parameters: [{ name: "id", in: "path", schema: { type: "string" } }],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exp });
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opB",
+    tab: "debug",
+  });
+  p.$("url").value = "http://127.0.0.1:9090/b/42";
+  // 点击分组节点修改 activeKey
+  p.window.document.querySelector("summary").click();
+  // 切到项目 B 再切回 A
+  p.tickContext();
+  const toB = p.rawSent.findLast((m) => m.op === "context");
+  p.receive({
+    op: "config",
+    clientId: toB.clientId,
+    requestId: toB.requestId,
+    projectRoot: "/other",
+    config: {},
+    tokenSet: false,
+  });
+  p.tickContext();
+  const toA = p.rawSent.findLast((m) => m.op === "context");
+  p.receive({
+    op: "config",
+    clientId: toA.clientId,
+    requestId: toA.requestId,
+    projectRoot: "/project",
+    config: {},
+    tokenSet: false,
+  });
+  assert.equal(p.$("url").value, "http://127.0.0.1:9090/b/42");
+  const idInput = p
+    .$("debug-params")
+    .querySelector('input[data-param-name="id"]');
+  assert.equal(idInput.value, "42");
+  // 编辑路径参数保留自定义 origin
+  idInput.value = "99";
+  idInput.dispatchEvent(new p.window.Event("input", { bubbles: true }));
+  assert.equal(p.$("url").value, "http://127.0.0.1:9090/b/99");
+  p.dom.window.close();
+});
+
+test("在途 debug 响应在切换接口后写回原接口草稿而非覆盖当前界面", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/a",
+        handler: "Api.a",
+        file: "Api.java",
+        line: 1,
+        operation: {
+          operationId: "opA",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "GET",
+        path: "/b",
+        handler: "Api.b",
+        file: "Api.java",
+        line: 2,
+        operation: {
+          operationId: "opB",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exp });
+  p.$("send").click();
+  const debugReq = p.rawSent.findLast((m) => m.op === "debug");
+  // 请求返回前切到 opB
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opB",
+    tab: "debug",
+  });
+  p.receive({
+    op: "response",
+    clientId: debugReq.clientId,
+    requestId: debugReq.requestId,
+    projectRoot: "/project",
+    response: { status: 200, body: '{"from":"A"}', durationMs: 12 },
+  });
+  assert.equal(p.$("response").textContent, "尚未发送请求");
+  // 切回 opA 应看到其响应
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opA",
+    tab: "debug",
+  });
+  assert.match(p.$("response").textContent, /"from": "A"/);
+  p.dom.window.close();
+});
+
+test("未改动接口切换不污染 debugDrafts，空扫描清空调试表单，过期取消不是成功样式", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/a",
+        handler: "Api.a",
+        file: "Api.java",
+        line: 1,
+        operation: {
+          operationId: "opA",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "GET",
+        path: "/b",
+        handler: "Api.b",
+        file: "Api.java",
+        line: 2,
+        operation: {
+          operationId: "opB",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exp });
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opB",
+    tab: "debug",
+  });
+  p.$("base_url").value = "http://127.0.0.1:7777";
+  p.$("save-debug").click();
+  const saveReq = p.rawSent.findLast((m) => m.op === "save-debug");
+  p.receive({
+    op: "debug-saved",
+    clientId: saveReq.clientId,
+    requestId: saveReq.requestId,
+    projectRoot: "/project",
+    module_urls: { "": "http://127.0.0.1:7777" },
+    global_headers: "",
+  });
+  p.receive({
+    op: "focus-endpoint",
+    projectRoot: "/project",
+    operationId: "opA",
+    tab: "debug",
+  });
+  assert.equal(p.$("url").value, "http://127.0.0.1:7777/a");
+
+  // 空扫描清空调试表单
+  p.$("scan").click();
+  const scanReq = p.rawSent.findLast((m) => m.op === "scan");
+  p.receive({
+    op: "scan",
+    clientId: scanReq.clientId,
+    requestId: scanReq.requestId,
+    projectRoot: "/project",
+    export: {
+      endpoints: [],
+      document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+      warnings: [],
+      notices: [],
+    },
+  });
+  assert.equal(p.$("url").value, "");
+  assert.equal(p.$("response").textContent, "尚未发送请求");
+
+  // 取消过期确认不显示绿色 success 样式
+  p.$("scan").click();
+  const confirmHostReq = p.rawSent.findLast((m) => m.op === "scan");
+  p.receive({
+    op: "confirm-action",
+    clientId: confirmHostReq.clientId,
+    requestId: confirmHostReq.requestId,
+    projectRoot: "/project",
+    confirmId: "c1",
+    action: "upload",
+    title: "确认",
+    body: "确认上传？",
+  });
+  p.$("confirm-cancel").click();
+  const cancelReq = p.rawSent.findLast((m) => m.op === "confirm-action");
+  p.receive({
+    op: "notice",
+    clientId: cancelReq.clientId,
+    requestId: cancelReq.requestId,
+    projectRoot: "/project",
+    message: "已取消操作",
+  });
+  assert.equal(p.$("status").classList.contains("success"), false);
+  p.dom.window.close();
+});
+
+test("分片 context 响应到达时续期超时避免中途被重试打断", () => {
+  const p = panel();
+  p.tickContext();
+  const ctxReq = p.rawSent.findLast((m) => m.op === "context");
+  const payload = JSON.stringify({
+    op: "config",
+    clientId: ctxReq.clientId,
+    requestId: ctxReq.requestId,
+    projectRoot: "/other",
+    config: {},
+    tokenSet: false,
+    message: "loaded",
+  });
+  const mid = Math.floor(payload.length / 2);
+  p.advanceClock(2500);
+  p.receive({
+    op: "chunk",
+    clientId: ctxReq.clientId,
+    requestId: ctxReq.requestId,
+    index: 0,
+    total: 2,
+    data: payload.slice(0, mid),
+  });
+  // 距离首片仅 2500ms（距请求发送已 5000ms），不应重发 context
+  p.advanceClock(2500);
+  p.tickContext();
+  assert.equal(p.rawSent.filter((m) => m.op === "context").length, 1);
+  p.receive({
+    op: "chunk",
+    clientId: ctxReq.clientId,
+    requestId: ctxReq.requestId,
+    index: 1,
+    total: 2,
+    data: payload.slice(mid),
+  });
+  assert.equal(p.$("status").textContent, "loaded");
+  p.dom.window.close();
+});
+
+test("多选模式默认关闭无勾选框，开启后跨 Controller 勾选并批量上传", () => {
+  const p = panel();
+  p.reply({ op: "scan", export: treeExport() });
+  assert.equal(
+    p.window.document.querySelectorAll('input[type="checkbox"]').length,
+    0,
+  );
+  p.$("multi-select-toggle").click();
+  const cbs = p.window.document.querySelectorAll(".endpoint-row .tree-check");
+  assert.ok(cbs.length >= 2);
+  cbs[0].click();
+  cbs[1].click();
+  assert.equal(p.$("multi-select-count").textContent, "已选 2 个");
+  p.$("batch-upload").click();
+  const req = p.sent.at(-1);
+  assert.equal(req.op, "upload");
+  assert.equal(req.selected.length, 2);
+  p.dom.window.close();
+});
+
+test("筛选芯片、变更徽章、吸顶栏、分隔条高度持久化与在线目录分支同步", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/ok",
+        handler: "Api.ok",
+        file: "Api.java",
+        line: 1,
+        fingerprint: "fp1",
+        operation: {
+          operationId: "op-ok",
+          summary: "正常",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "POST",
+        path: "/bad",
+        handler: "Api.bad",
+        file: "Api.java",
+        line: 2,
+        fingerprint: "fp2",
+        warnings: ["错误"],
+        operation: {
+          operationId: "op-bad",
+          deprecated: true,
+          summary: "废弃报错",
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: ["错误"],
+    notices: [],
+  };
+  p.tickContext();
+  const ctxReq = p.rawSent.findLast((m) => m.op === "context");
+  p.receive({
+    op: "config",
+    clientId: ctxReq.clientId,
+    requestId: ctxReq.requestId,
+    projectRoot: "/project",
+    config: { project_id: "123" },
+    tokenSet: true,
+    syncedFingerprints: { "op-ok": "fp1" },
+    snapshot: { projectRoot: "/project", export: exp, scannedAtMs: Date.now() },
+  });
+  // 变更徽章：op-bad 是新增接口
+  assert.equal(p.$("detail-route").textContent, "/ok");
+  p.$("filter-errors").click();
+  assert.equal(p.window.document.querySelectorAll(".endpoint-row").length, 1);
+  p.$("filter-hide-deprecated").click();
+  assert.equal(p.window.document.querySelectorAll(".endpoint-row").length, 0);
+  p.$("filter-errors").click();
+  p.$("filter-hide-deprecated").click();
+  p.$("filter-changed").click();
+  assert.equal(p.window.document.querySelectorAll(".endpoint-row").length, 1);
+  // 分隔条键盘调整高度并持久化
+  p.$("split-resizer").dispatchEvent(
+    new p.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+  );
+  assert.equal(p.sent.at(-1).op, "save-ui-prefs");
+  assert.ok(p.sent.at(-1).uiPrefs.treeHeightPx >= 120);
+  const prefsReq = p.rawSent.findLast((m) => m.op === "save-ui-prefs");
+  p.receive({
+    op: "ui-prefs",
+    clientId: prefsReq.clientId,
+    requestId: prefsReq.requestId,
+    projectRoot: "/project",
+    uiPrefs: prefsReq.uiPrefs,
+  });
+  // 在线分支与目录填充下拉并同步输入框
+  p.$("load-targets").click();
+  const tgtReq = p.rawSent.findLast((m) => m.op === "list-targets");
+  p.receive({
+    op: "targets",
+    clientId: tgtReq.clientId,
+    requestId: tgtReq.requestId,
+    projectRoot: "/project",
+    projectId: "123",
+    server: "https://api.apifox.com",
+    branches: [{ id: "9", name: "dev", is_main: false }],
+    endpointFolders: [{ id: "7", name: "订单", path: "业务 / 订单" }],
+    schemaFolders: [{ id: "8", name: "DTO", path: "公共 / DTO" }],
+    notices: [],
+  });
+  p.$("branch-select").value = "9";
+  p.$("branch-select").dispatchEvent(new p.window.Event("change"));
+  assert.equal(p.$("branch").value, "9");
+  p.$("endpoint-folder-select").value = "7";
+  p.$("endpoint-folder-select").dispatchEvent(new p.window.Event("change"));
+  assert.equal(p.$("endpoint_folder").value, "7");
+  p.dom.window.close();
+});
+
+test("调试 JSON 校验格式化、复制 .http/TS/响应与环境预设", () => {
+  const p = panel();
+  const exp = {
+    endpoints: [
+      {
+        method: "POST",
+        path: "/orders",
+        handler: "Order.create",
+        file: "Order.java",
+        line: 1,
+        operation: {
+          operationId: "create-order",
+          summary: "创建订单",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/OrderReq" },
+              },
+            },
+          },
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: {
+      openapi: "3.0.3",
+      paths: {},
+      components: {
+        schemas: {
+          OrderReq: {
+            type: "object",
+            required: ["id"],
+            properties: { id: { type: "integer" } },
+          },
+        },
+      },
+    },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exp });
+  p.$("header-copy-http").click();
+  assert.equal(p.sent.at(-1).op, "copy");
+  assert.match(p.sent.at(-1).text, /POST http:\/\/localhost:8080\/orders/);
+  const copyHttpReq = p.rawSent.findLast((m) => m.op === "copy");
+  p.receive({
+    op: "notice",
+    clientId: copyHttpReq.clientId,
+    requestId: copyHttpReq.requestId,
+    projectRoot: "/project",
+    message: "已复制",
+  });
+  p.$("header-copy-ts").click();
+  assert.match(p.sent.at(-1).text, /export interface OrderReq/);
+  const copyTsReq = p.rawSent.findLast((m) => m.op === "copy");
+  p.receive({
+    op: "notice",
+    clientId: copyTsReq.clientId,
+    requestId: copyTsReq.requestId,
+    projectRoot: "/project",
+    message: "已复制",
+  });
+  p.$("body").value = '{"id":1';
+  p.$("body").dispatchEvent(new p.window.Event("input"));
+  assert.equal(p.$("body-hint").classList.contains("hidden"), false);
+  p.$("body").value = '{"id":1}';
+  p.$("format-debug-json").click();
+  assert.equal(p.$("body-hint").classList.contains("hidden"), true);
+  assert.equal(p.$("body").value, '{\n  "id": 1\n}');
+  // 环境保存
+  p.$("debug-env-name").value = "Dev";
+  p.$("save-debug-env").click();
+  assert.equal(p.sent.at(-1).op, "save-debug");
+  assert.equal(p.sent.at(-1).debug_envs[0].name, "Dev");
+  p.dom.window.close();
+});

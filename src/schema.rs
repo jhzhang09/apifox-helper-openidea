@@ -99,14 +99,20 @@ pub struct Type {
 }
 impl Type {
     pub fn parse(s: &str) -> Self {
-        let s = s
-            .trim()
-            .trim_start_matches("?extends")
-            .trim_start_matches("?super")
-            .trim_start_matches("out ")
-            .trim_start_matches("in ");
-        let nullable = s.ends_with('?');
-        let s = s.trim_end_matches('?');
+        let s = s.trim();
+        let (s, nullable) = if s == "?" || s == "*" {
+            (s, false)
+        } else {
+            let s = s
+                .trim_start_matches("? extends ")
+                .trim_start_matches("? super ")
+                .trim_start_matches("?extends")
+                .trim_start_matches("?super")
+                .trim_start_matches("out ")
+                .trim_start_matches("in ");
+            let nullable = s.ends_with('?');
+            (s.trim_end_matches('?'), nullable)
+        };
         let mut s = s;
         let mut array = 0;
         while let Some(base) = s.strip_suffix("[]").or_else(|| s.strip_suffix("...")) {
@@ -182,7 +188,11 @@ impl Type {
                     "<{}>",
                     self.args
                         .iter()
-                        .map(Self::cache_signature)
+                        .map(|arg| format!(
+                            "{}{}",
+                            arg.cache_signature(),
+                            if arg.nullable { "?" } else { "" }
+                        ))
                         .collect::<Vec<_>>()
                         .join(",")
                 )
@@ -794,7 +804,11 @@ impl<'a> ClassIndex<'a> {
             if let Some(c) = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod) {
                 return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
             }
-            let broken = self.broken_for_qualified_in_module(&buf, ctx_mod, false);
+            let broken = match broken_ctx_mod {
+                Some(m) => self.broken_for_qualified_in_module(&buf, m, false),
+                None if ctx.is_external => Vec::new(),
+                None => self.broken_for_qualified_in_module(&buf, ctx_mod, false),
+            };
             if !broken.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings: broken,
@@ -847,8 +861,9 @@ impl<'a> ClassIndex<'a> {
             .broken_sources
             .iter()
             .filter(|b| {
-                (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
-                    || source_module_path(&b.path) == ctx_mod)
+                let b_mod = source_module_path(&b.path);
+                let scope_mod = broken_ctx_mod.unwrap_or(ctx_mod);
+                (!self.has_workspace_qualified_in_module(&buf, scope_mod) || b_mod == scope_mod)
                     && self.broken_matches_qualified(b, &buf, false, broken_ctx_mod)
             })
             .map(|b| b.warning.clone())
@@ -888,7 +903,7 @@ impl<'a> ClassIndex<'a> {
                     }
                     Some(found) => {
                         let found_mod = source_module_path(&found.path);
-                        broken_mod == ctx_mod
+                        broken_ctx_mod == Some(broken_mod)
                             || broken_mod == found_mod
                             || (broken_ctx_mod.is_some_and(|m| m != found_mod)
                                 && self.is_relevant_workspace_module_for_external(
@@ -1043,6 +1058,7 @@ pub(crate) fn is_implicit_builtin_type(name: &str) -> bool {
             | "Void"
             | "Unit"
             | "?"
+            | "*"
             | "Throwable"
             | "Exception"
             | "RuntimeException"
@@ -1105,6 +1121,7 @@ pub struct Schemas<'a> {
     pub(crate) index: ClassIndex<'a>,
     rule_warnings: &'a [crate::rules::RuleWarning],
     request_module_stack: Vec<String>,
+    validation_groups_stack: Vec<BTreeSet<String>>,
 }
 impl<'a> Schemas<'a> {
     pub fn new(classes: &'a [Class]) -> Self {
@@ -1140,7 +1157,19 @@ impl<'a> Schemas<'a> {
             ),
             rule_warnings,
             request_module_stack: Vec::new(),
+            validation_groups_stack: Vec::new(),
         }
+    }
+    pub fn push_validation_groups(&mut self, groups: BTreeSet<String>) {
+        self.validation_groups_stack.push(groups);
+    }
+    pub fn pop_validation_groups(&mut self) {
+        self.validation_groups_stack.pop();
+    }
+    fn active_validation_groups(&self) -> Option<&BTreeSet<String>> {
+        self.validation_groups_stack
+            .last()
+            .filter(|g| !g.is_empty())
     }
     fn effective_request_module<'b>(&'b self, ctx: &'b Class) -> Option<&'b str> {
         if !ctx.is_external {
@@ -1504,11 +1533,13 @@ impl<'a> Schemas<'a> {
             | "CompletableFuture" | "DeferredResult" | "Callable" => {
                 return self.schema(&first, ctx);
             }
-            "List" | "Set" | "Collection" | "Iterable" | "ArrayList" | "LinkedList" | "Array"
-            | "Flux" | "Sequence" | "MutableList" | "MutableSet" => {
+            "List" | "Set" | "Collection" | "Iterable" | "ArrayList" | "LinkedList" | "HashSet"
+            | "LinkedHashSet" | "TreeSet" | "Array" | "Flux" | "Sequence" | "MutableList"
+            | "MutableSet" => {
                 return json!({"type":"array","items":self.schema(&first,ctx)});
             }
-            "Map" | "HashMap" | "LinkedHashMap" | "SortedMap" | "MutableMap" => {
+            "Map" | "HashMap" | "LinkedHashMap" | "TreeMap" | "SortedMap" | "AbstractMap"
+            | "ConcurrentHashMap" | "MutableMap" => {
                 return json!({"type":"object","additionalProperties":self.schema(ty.args.get(1).unwrap_or(&Type::parse("Object")),ctx)});
             }
             "String" | "char" | "Character" | "Char" | "CharSequence" => {
@@ -1527,7 +1558,7 @@ impl<'a> Schemas<'a> {
             "MultipartFile" | "File" | "InputStream" => {
                 return json!({"type":"string","format":"binary"});
             }
-            "Object" | "Any" | "?" => return json!({}),
+            "Object" | "Any" | "?" | "*" => return json!({}),
             "void" | "Void" | "Unit" | "" => {
                 return json!({"type":"object"});
             }
@@ -1570,7 +1601,12 @@ impl<'a> Schemas<'a> {
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         };
-        let signature = resolved.cache_signature();
+        let mut signature = resolved.cache_signature();
+        if let Some(groups) = self.active_validation_groups() {
+            let joined = groups.iter().cloned().collect::<Vec<_>>().join(",");
+            signature.push_str("|grp:");
+            signature.push_str(&joined);
+        }
         // 完整签名只作内部标识；导出时统一映射为可读模型名。
         let key = component_key(&signature);
         self.types.insert(key.clone(), resolved.clone());
@@ -1979,11 +2015,20 @@ impl<'a> Schemas<'a> {
                 self.notice(format!("{} 继承 Map，动态字段按 additionalProperties 保留，声明中未确定的键不会推测（{}）", class.name, class.path));
             } else if let Some(parent) = self.resolve_type(&ty, class) {
                 let canonical = self.canonical(&ty, class);
-                let b = parent
+                let b: BTreeMap<String, Type> = parent
                     .generics
                     .iter()
-                    .cloned()
-                    .zip(canonical.args)
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let actual = canonical.args.get(i).cloned().unwrap_or_else(|| {
+                            self.notice(format!(
+                                "{} 未指定泛型参数 {name}，对应字段保留为开放结构（{}）",
+                                parent.name, parent.path
+                            ));
+                            Type::parse("Object")
+                        });
+                        (name.clone(), actual)
+                    })
                     .collect();
                 let pushed = if !class.is_external && parent.is_external {
                     self.request_module_stack
@@ -2045,15 +2090,27 @@ impl<'a> Schemas<'a> {
             if crate::documentation::field_deprecated(f) {
                 schema["deprecated"] = json!(true);
             }
-            if ["NotNull", "NotBlank", "NotEmpty"]
-                .iter()
-                .any(|a| has(&f.annotations, a))
-                || annotation(&f.annotations, "Schema").is_some_and(|a| {
-                    a.value("required").as_deref() == Some("true")
-                        || a.value("requiredMode").as_deref()
-                            == Some("Schema.RequiredMode.REQUIRED")
+            if ["NotNull", "NotBlank", "NotEmpty"].iter().any(|name| {
+                f.annotations.iter().any(|a| {
+                    if a.name != *name {
+                        return false;
+                    }
+                    let Some(active) = self.active_validation_groups() else {
+                        return true;
+                    };
+                    let raw_groups = a.values("groups");
+                    if raw_groups.is_empty() {
+                        return active.contains("Default");
+                    }
+                    raw_groups.iter().any(|g| {
+                        let simple = normalize_group_name(g);
+                        simple == "Default" || active.contains(&simple)
+                    })
                 })
-            {
+            }) || annotation(&f.annotations, "Schema").is_some_and(|a| {
+                a.value("required").as_deref() == Some("true")
+                    || a.value("requiredMode").as_deref() == Some("Schema.RequiredMode.REQUIRED")
+            }) {
                 required.push(name.clone());
             }
             props.insert(name, schema);
@@ -2323,6 +2380,89 @@ pub fn component_key(s: &str) -> String {
         })
         .collect()
 }
+pub(crate) fn normalize_group_name(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("::class.java")
+        .trim_end_matches("::class")
+        .trim_end_matches(".class")
+        .trim();
+    trimmed.rsplit('.').next().unwrap_or(trimmed).to_string()
+}
+
+pub(crate) fn extract_validation_groups(anns: &[source::Annotation]) -> BTreeSet<String> {
+    let mut groups = BTreeSet::new();
+    for a in anns {
+        if a.name == "Validated" {
+            for g in a.values("value") {
+                let s = normalize_group_name(&g);
+                if !s.is_empty() {
+                    groups.insert(s);
+                }
+            }
+        }
+    }
+    groups
+}
+
+fn format_json_pattern_example(pattern: &str) -> Option<String> {
+    let p = pattern.trim();
+    if p.is_empty() || p.len() > 64 {
+        return None;
+    }
+    let bytes = p.as_bytes();
+    let mut out = String::with_capacity(p.len() + 4);
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            let ch = p[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let rest = &p[i..];
+        let matched = [
+            ("yyyy", "2026"),
+            ("YYYY", "2026"),
+            ("yy", "26"),
+            ("MM", "11"),
+            ("dd", "17"),
+            ("HH", "12"),
+            ("hh", "12"),
+            ("mm", "30"),
+            ("ss", "00"),
+            ("SSS", "000"),
+            ("XXX", "+08:00"),
+            ("XX", "+0800"),
+            ("X", "+08"),
+            ("Z", "+0800"),
+        ]
+        .into_iter()
+        .find(|(tok, _)| rest.starts_with(tok));
+        if let Some((tok, rep)) = matched {
+            out.push_str(rep);
+            i += tok.len();
+        } else {
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn decorate(schema: &mut Value, f: &Field) {
     if let Some(desc) = crate::documentation::field_description(f) {
         schema["description"] = json!(desc);
@@ -2341,14 +2481,32 @@ pub fn decorate(schema: &mut Value, f: &Field) {
         ("DecimalMax", "value", "maximum"),
     ] {
         if let Some(v) = annotation(&f.annotations, a).and_then(|a| a.value(key)) {
-            schema[dest] = if matches!(dest, "minimum" | "maximum") {
-                v.parse::<f64>().map(|n| json!(n)).unwrap_or(json!(v))
-            } else if matches!(dest, "default" | "example") {
-                typed_value(&v, schema)
+            if matches!(dest, "minimum" | "maximum") {
+                let normalized = v
+                    .trim()
+                    .replace('_', "")
+                    .trim_end_matches(['L', 'l', 'F', 'f', 'D', 'd'])
+                    .to_string();
+                if let Ok(n) = normalized.parse::<f64>()
+                    && n.is_finite()
+                {
+                    schema[dest] = json!(n);
+                }
             } else {
-                json!(v)
-            };
+                schema[dest] = if matches!(dest, "default" | "example") {
+                    typed_value(&v, schema)
+                } else {
+                    json!(v)
+                };
+            }
         }
+    }
+    if schema.get("example").is_none()
+        && let Some(pattern) =
+            annotation(&f.annotations, "JsonFormat").and_then(|a| a.value("pattern"))
+        && let Some(example) = format_json_pattern_example(&pattern)
+    {
+        schema["example"] = json!(example);
     }
     if let Some(a) = annotation(&f.annotations, "Size") {
         let array = schema["type"] == "array";

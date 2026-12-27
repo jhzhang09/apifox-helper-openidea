@@ -42,22 +42,23 @@ pub fn resolve_external_classes(
 
 pub fn resolve_external_classes_with_task(
     project: &host::Project,
-    _root: &str,
+    root: &str,
     classes: &[Class],
     scope: &Scope,
     task: Option<&host::Task>,
 ) -> Result<ExternalResolution, Error> {
-    resolve_external_classes_impl(project, classes, scope, DEFAULT_REPO_ROOTS, task)
+    resolve_external_classes_impl(project, root, classes, scope, DEFAULT_REPO_ROOTS, task)
 }
 
 pub fn resolve_external_classes_with_roots(
     project: &host::Project,
-    _root: &str,
+    root: &str,
     classes: &[Class],
     scope: &Scope,
     repo_roots: &[&str],
 ) -> ExternalResolution {
-    resolve_external_classes_impl(project, classes, scope, repo_roots, None).unwrap_or_default()
+    resolve_external_classes_impl(project, root, classes, scope, repo_roots, None)
+        .unwrap_or_default()
 }
 
 fn check_cancelled(task: Option<&host::Task>) -> Result<(), Error> {
@@ -69,6 +70,7 @@ fn check_cancelled(task: Option<&host::Task>) -> Result<(), Error> {
 
 fn resolve_external_classes_impl(
     project: &host::Project,
+    root: &str,
     classes: &[Class],
     scope: &Scope,
     repo_roots: &[&str],
@@ -95,7 +97,7 @@ fn resolve_external_classes_impl(
         .map(|r| r.trim_end_matches(['/', '\\']).to_string())
         .collect();
 
-    let mut deps = collect_project_deps(project, &active_roots, task)?;
+    let mut deps = collect_project_deps(project, root, &active_roots, task)?;
     let mut jar_count = 0usize;
 
     if !active_roots.is_empty() {
@@ -587,6 +589,7 @@ fn remove_pom_blocks(xml: &mut String, block: &str) {
         if let Some(rel_e) = xml[s..].find(&close) {
             xml.replace_range(s..s + rel_e + close.len(), "");
         } else {
+            xml.truncate(s);
             break;
         }
     }
@@ -679,6 +682,11 @@ fn parse_pom(xml: &str) -> PomData {
 
     if let Some(dm_xml) = extract_tag(&cleaned, "dependencyManagement") {
         for dep_xml in extract_all_blocks(dm_xml, "dependency") {
+            if extract_tag(dep_xml, "type") == Some("test-jar")
+                || extract_tag(dep_xml, "classifier") == Some("tests")
+            {
+                continue;
+            }
             if let (Some(g), Some(a)) = (
                 extract_tag(dep_xml, "groupId"),
                 extract_tag(dep_xml, "artifactId"),
@@ -690,20 +698,9 @@ fn parse_pom(xml: &str) -> PomData {
         }
     }
 
-    // 移除 dependencyManagement 块后再提取直接 dependencies
-    let direct_xml = if let (Some(s), Some(e)) = (
-        cleaned.find("<dependencyManagement>"),
-        cleaned.find("</dependencyManagement>"),
-    ) && e > s
-    {
-        format!(
-            "{}{}",
-            &cleaned[..s],
-            &cleaned[e + "</dependencyManagement>".len()..]
-        )
-    } else {
-        cleaned.clone()
-    };
+    // 移除全部 dependencyManagement 块后再提取直接 dependencies
+    let mut direct_xml = cleaned.clone();
+    remove_pom_blocks(&mut direct_xml, "dependencyManagement");
     for deps_block in extract_all_blocks(&direct_xml, "dependencies") {
         for dep_xml in extract_all_blocks(deps_block, "dependency") {
             if let (Some(g), Some(a)) = (
@@ -828,8 +825,34 @@ fn expand_bom_managed(
     .cloned() else {
         return;
     };
+    // 展开 BOM 自身的 parent 链（先祖先再当前 BOM，子类覆盖父类属性与管理版本）
+    let mut chain = vec![bom];
+    let mut visited_parents = HashSet::new();
+    for _ in 0..4 {
+        let Some((pg, pa, pv)) = chain.last().and_then(|p| p.parent.clone()) else {
+            break;
+        };
+        if !visited_parents.insert((pg.clone(), pa.clone(), pv.clone())) {
+            break;
+        }
+        let Some(parent_bom) =
+            load_repo_pom_cached(repo_roots, &pg, &pa, &pv, repo_cache, loaded_parent_poms)
+                .cloned()
+        else {
+            break;
+        };
+        chain.push(parent_bom);
+    }
+    chain.reverse();
+
+    let mut chain_props = BTreeMap::new();
+    for p in &chain {
+        for (k, v) in &p.properties {
+            chain_props.insert(k.clone(), v.clone());
+        }
+    }
     let mut bom_props = inherited_props.clone();
-    for (k, v) in &bom.properties {
+    for (k, v) in chain_props {
         if matches!(
             k.as_str(),
             "project.version"
@@ -837,26 +860,28 @@ fn expand_bom_managed(
                 | "project.parent.version"
                 | "project.parent.groupId"
         ) {
-            bom_props.insert(k.clone(), v.clone());
+            bom_props.insert(k, v);
         } else {
-            bom_props.entry(k.clone()).or_insert_with(|| v.clone());
+            bom_props.entry(k).or_insert(v);
         }
     }
     let mut nested_boms = Vec::new();
-    for (mg, ma, mv, ms) in &bom.managed_deps {
-        let g_res = interpolate_props(mg, &bom_props);
-        let a_res = interpolate_props(ma, &bom_props);
-        let Some(mv) = mv else {
-            continue;
-        };
-        let v_res = interpolate_props(mv, &bom_props);
-        if v_res.contains("${") || v_res.is_empty() {
-            continue;
-        }
-        if ms.as_deref() == Some("import") {
-            nested_boms.push((g_res, a_res, v_res));
-        } else {
-            out_managed.entry((g_res, a_res)).or_insert(v_res);
+    for p in chain.iter().rev() {
+        for (mg, ma, mv, ms) in &p.managed_deps {
+            let g_res = interpolate_props(mg, &bom_props);
+            let a_res = interpolate_props(ma, &bom_props);
+            let Some(mv) = mv else {
+                continue;
+            };
+            let v_res = interpolate_props(mv, &bom_props);
+            if v_res.contains("${") || v_res.is_empty() {
+                continue;
+            }
+            if ms.as_deref() == Some("import") {
+                nested_boms.push((g_res, a_res, v_res));
+            } else {
+                out_managed.entry((g_res, a_res)).or_insert(v_res);
+            }
         }
     }
     for (bg, ba, bv) in nested_boms {
@@ -918,14 +943,20 @@ fn resolve_effective_pom(
 
     let mut managed_scopes = HashMap::new();
     let mut effective_managed: HashMap<(String, String), String> = HashMap::new();
-    let mut parent_snapshot: HashMap<(String, String), String> = HashMap::new();
+    let parent_snapshot: HashMap<(String, String), String> = if chain.len() > 1 {
+        resolve_effective_pom(
+            &chain[..chain.len() - 1],
+            repo_roots,
+            repo_cache,
+            loaded_parent_poms,
+        )
+        .effective_managed
+    } else {
+        HashMap::new()
+    };
     let mut visited_boms = HashSet::new();
 
-    for (idx, pom) in chain.iter().enumerate() {
-        let is_current = idx + 1 == chain.len();
-        if is_current {
-            parent_snapshot = effective_managed.clone();
-        }
+    for pom in chain {
         let mut step_props = effective_props.clone();
         for (k, v) in &pom.properties {
             if matches!(
@@ -1220,13 +1251,19 @@ pub fn collect_workspace_module_deps(
 }
 
 fn rel_workspace_path(root: &str, path: &str) -> String {
-    let root = root.trim_end_matches(['/', '\\']);
-    let stripped = if !root.is_empty() && path.starts_with(root) {
-        &path[root.len()..]
+    let norm_root = root.replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+    let norm_path = path.replace('\\', "/");
+    let stripped = if !norm_root.is_empty()
+        && (norm_path == norm_root
+            || (norm_path.starts_with(norm_root)
+                && norm_path.as_bytes().get(norm_root.len()) == Some(&b'/')))
+    {
+        &norm_path[norm_root.len()..]
     } else {
-        path
+        norm_path.as_str()
     };
-    stripped.trim_start_matches(['/', '\\']).to_string()
+    stripped.trim_start_matches('/').to_string()
 }
 
 fn strip_gradle_comments(text: &str) -> String {
@@ -2187,6 +2224,7 @@ fn extract_gradle_project_refs_in_deps_block(
 
 fn collect_project_deps(
     project: &host::Project,
+    root: &str,
     repo_roots: &[String],
     task: Option<&host::Task>,
 ) -> Result<ProjectDeps, Error> {
@@ -2203,22 +2241,22 @@ fn collect_project_deps(
             {
                 t.report(0, None, Some("正在读取 Maven POM 配置..."));
             }
-            if !source::ignored_path(&path)
+            let rel = rel_workspace_path(root, &path);
+            if !source::ignored_path(&rel)
                 && let Ok(text) = project.read_file(&path)
             {
                 out.has_pom = true;
-                fp = fnv1a_update(fp, path.as_bytes());
+                fp = fnv1a_update(fp, rel.as_bytes());
                 fp = fnv1a_update(fp, &[0]);
                 fp = fnv1a_update(fp, text.as_bytes());
                 let data = parse_pom(&text);
                 if let Some(coord) = &data.self_coord {
                     out.workspace_modules.insert(coord.clone());
                 }
-                let norm = path.trim_start_matches('/');
-                let depth = norm.bytes().filter(|&b| b == b'/').count();
+                let depth = rel.bytes().filter(|&b| b == b'/').count();
                 poms.push(WorkspacePom {
                     depth,
-                    path: norm.to_string(),
+                    path: rel,
                     data,
                 });
             }
@@ -2258,61 +2296,67 @@ fn collect_project_deps(
             &mut repo_cache,
             &mut out.loaded_parent_poms,
         );
+        // 先按本模块自身的 effective_managed 解析继承链上的直接依赖，再合并到全局首选表，
+        // 避免根模块旧版本或兄弟模块覆盖污染本模块。
+        for pom in &chain {
+            for dep in &pom.deps {
+                let Some((g_res, a_res)) = eff.compile_coord(dep) else {
+                    continue;
+                };
+                let coord = (g_res, a_res);
+                let v_res = dep
+                    .2
+                    .as_deref()
+                    .map(|raw| interpolate_props(raw, &eff.props))
+                    .filter(|s| !s.contains("${") && !s.is_empty())
+                    .or_else(|| eff.effective_managed.get(&coord).cloned())
+                    .or_else(|| out.preferred_versions.get(&coord).cloned());
+                if let Some(ver) = &v_res {
+                    out.preferred_versions.insert(coord.clone(), ver.clone());
+                }
+                match declared_map.get_mut(&coord) {
+                    Some(slot) => {
+                        if v_res.is_some() {
+                            *slot = v_res;
+                        }
+                    }
+                    None => {
+                        declared_map.insert(coord, v_res);
+                    }
+                }
+            }
+        }
         for (coord, ver) in eff.effective_managed.drain() {
             out.preferred_versions.entry(coord).or_insert(ver);
         }
         for (coord, ver) in eff.own_managed.drain() {
             out.preferred_versions.insert(coord, ver);
         }
-        for dep in &poms[idx].data.deps {
-            let Some((g_res, a_res)) = eff.compile_coord(dep) else {
-                continue;
-            };
-            let v_res = dep
-                .2
-                .as_deref()
-                .map(|raw| interpolate_props(raw, &eff.props))
-                .filter(|s| !s.contains("${") && !s.is_empty())
-                .or_else(|| {
-                    out.preferred_versions
-                        .get(&(g_res.clone(), a_res.clone()))
-                        .cloned()
-                });
-            if let Some(ver) = &v_res {
-                out.preferred_versions
-                    .insert((g_res.clone(), a_res.clone()), ver.clone());
-            }
-            let coord = (g_res, a_res);
-            match declared_map.get_mut(&coord) {
-                Some(slot) => {
-                    if v_res.is_some() {
-                        *slot = v_res;
-                    }
-                }
-                None => {
-                    declared_map.insert(coord, v_res);
-                }
-            }
-        }
     }
     for ((g, a), v) in declared_map {
         out.declared_deps.push((g, a, v));
     }
 
-    collect_gradle_deps(project, &mut out, task)?;
+    collect_gradle_deps(project, root, &mut out, task)?;
     Ok(out)
 }
 
 fn collect_gradle_deps(
     project: &host::Project,
+    root: &str,
     out: &mut ProjectDeps,
     task: Option<&host::Task>,
 ) -> Result<(), Error> {
-    let mut catalog_versions = HashMap::new();
     if let Ok(files) = project.find_files("**/libs.versions.toml", 20) {
         for path in files {
             check_cancelled(task)?;
+            let rel = rel_workspace_path(root, &path);
+            if source::ignored_path(&rel) {
+                continue;
+            }
             if let Ok(text) = project.read_file(&path) {
+                let mut catalog_versions = HashMap::new();
+                let mut libraries = Vec::new();
                 let mut section = "";
                 for line in text.lines() {
                     let line = line.trim();
@@ -2326,15 +2370,23 @@ fn collect_gradle_deps(
                     if section == "versions"
                         && let Some((k, v)) = line.split_once('=')
                     {
-                        let ver = v.trim().trim_matches(['"', '\'']);
+                        let raw_v = v.trim();
+                        let ver = read_quoted_literal(raw_v)
+                            .map(|(s, _)| s)
+                            .unwrap_or_else(|| {
+                                raw_v.split('#').next().unwrap_or(raw_v).trim().to_string()
+                            });
                         if !ver.is_empty() {
-                            catalog_versions.insert(k.trim().to_string(), ver.to_string());
+                            catalog_versions.insert(k.trim().to_string(), ver);
                         }
                     } else if section == "libraries"
                         && let Some((_, v)) = line.split_once('=')
                     {
-                        parse_gradle_library_toml(v.trim(), &catalog_versions, out);
+                        libraries.push(v.trim());
                     }
+                }
+                for lib in libraries {
+                    parse_gradle_library_toml(lib, &catalog_versions, out);
                 }
             }
         }
@@ -2343,7 +2395,8 @@ fn collect_gradle_deps(
         if let Ok(files) = project.find_files(glob, 100) {
             for path in files {
                 check_cancelled(task)?;
-                if !source::ignored_path(&path)
+                let rel = rel_workspace_path(root, &path);
+                if !source::ignored_path(&rel)
                     && let Ok(text) = project.read_file(&path)
                 {
                     extract_gradle_coordinates(&text, out);
@@ -2538,8 +2591,9 @@ fn scan_gradle_string_literals(text: &str) -> Vec<String> {
 
 fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out: &mut ProjectDeps) {
     if rhs.starts_with('"') || rhs.starts_with('\'') {
-        let s = rhs.trim_matches(['"', '\'']);
-        if let Some((g, a, v)) = parse_gradle_coordinate(s) {
+        if let Some((s, _)) = read_quoted_literal(rhs)
+            && let Some((g, a, v)) = parse_gradle_coordinate(&s)
+        {
             push_declared_dep(out, g, a, v);
         }
         return;
@@ -3523,10 +3577,31 @@ fn pick_gradle_jars_in_version_dir(ver_dir: &str, artifact: &str) -> Vec<(String
     main_jars.into_iter().map(|m| (m, src.clone())).collect()
 }
 
+fn has_windows_drive_path(raw: &str) -> bool {
+    if raw.contains(":\\") {
+        return true;
+    }
+    for line in raw.lines() {
+        let bytes = line.trim().as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && (bytes[i + 2] == b'/' || bytes[i + 2] == b'\\')
+                && (i == 0 || bytes[i - 1] == b';' || bytes[i - 1].is_ascii_whitespace())
+            {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_classpath_entries(raw: &str) -> Vec<String> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    let sep = if raw.contains(';') || raw.contains(":\\") || raw.contains(":/") {
+    let sep = if raw.contains(';') || has_windows_drive_path(raw) {
         ';'
     } else {
         ':'
@@ -3598,6 +3673,9 @@ fn maven_classpath(
         Err(Error::Cancelled) if task.is_some_and(|t| t.is_cancelled()) => {
             return Err(Error::Cancelled);
         }
+        Err(Error::Denied(_) | Error::Cancelled) => {
+            return Ok(None);
+        }
         Err(_) => {
             FAILED_MVN_FINGERPRINTS.with(|s| {
                 s.borrow_mut().insert(fingerprint);
@@ -3649,7 +3727,11 @@ fn fqn_to_jvm_name(fqn: &str) -> String {
     fqn.to_string()
 }
 
-fn javap_batch(project: &host::Project, classpath: &str, batch: &[String]) -> Vec<Class> {
+fn javap_batch(
+    project: &host::Project,
+    classpath: &str,
+    batch: &[String],
+) -> Result<Vec<Class>, Error> {
     let jvm_names: Vec<String> = batch.iter().map(|f| fqn_to_jvm_name(f)).collect();
     let mut args = Vec::new();
     if classpath.len() > 4096
@@ -3669,13 +3751,17 @@ fn javap_batch(project: &host::Project, classpath: &str, batch: &[String]) -> Ve
     args.push("-v".to_string());
     args.extend(jvm_names);
 
-    let Ok(output) = project.run_process("javap", &args, None) else {
-        return Vec::new();
+    let output = match project.run_process("javap", &args, None) {
+        Ok(out) => out,
+        Err(err @ (Error::Denied(_) | Error::NotFound(_) | Error::Cancelled)) => {
+            return Err(err);
+        }
+        Err(_) => return Ok(Vec::new()),
     };
     if output.stdout.trim().is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    classfile::parse_javap_verbose(&output.stdout)
+    Ok(classfile::parse_javap_verbose(&output.stdout))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3714,7 +3800,12 @@ fn resolve_via_mvn_javap(
                     Some("正在通过 javap 解析外部类型..."),
                 );
             }
-            for cls in javap_batch(project, &classpath, chunk) {
+            let batch_classes = match javap_batch(project, &classpath, chunk) {
+                Ok(list) => list,
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => return Ok(javap_resolved),
+            };
+            for cls in batch_classes {
                 if known_fqns.insert(cls.qualified()) {
                     all_classes.push(cls.clone());
                     resolved_classes.push(cls);
@@ -3804,6 +3895,215 @@ mod tests {
             collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn parse_classpath_entries_splits_unix_and_windows_separators() {
+        let unix = parse_classpath_entries(
+            "/Users/dev/.m2/a.jar:/Users/dev/.m2/b.jar\n/Users/dev/.m2/b.jar:/Users/dev/.m2/c.jar",
+        );
+        assert_eq!(
+            unix,
+            vec![
+                "/Users/dev/.m2/a.jar",
+                "/Users/dev/.m2/b.jar",
+                "/Users/dev/.m2/c.jar"
+            ]
+        );
+        let win = parse_classpath_entries(r"C:\m2\a.jar;D:/m2/b.jar;C:\m2\a.jar");
+        assert_eq!(win, vec![r"C:\m2\a.jar", "D:/m2/b.jar"]);
+    }
+
+    #[test]
+    fn parse_pom_skips_test_jar_in_dm_and_strips_multiple_dm_blocks() {
+        let pom = r#"
+            <project>
+              <groupId>com.acme</groupId><artifactId>svc</artifactId><version>1.0</version>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>com.acme</groupId><artifactId>common</artifactId><version>1.2.3</version>
+                  </dependency>
+                  <dependency>
+                    <groupId>com.acme</groupId><artifactId>common</artifactId><version>1.2.3</version>
+                    <type>test-jar</type><scope>test</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <profiles><profile>
+                <dependencyManagement>
+                  <dependencies>
+                    <dependency>
+                      <groupId>com.acme</groupId><artifactId>leaked</artifactId><version>9.9</version>
+                    </dependency>
+                  </dependencies>
+                </dependencyManagement>
+              </profile></profiles>
+              <dependencies>
+                <dependency>
+                  <groupId>com.acme</groupId><artifactId>common</artifactId>
+                </dependency>
+              </dependencies>
+            </project>
+        "#;
+        let data = parse_pom(pom);
+        assert_eq!(
+            data.managed_deps,
+            vec![(
+                "com.acme".into(),
+                "common".into(),
+                Some("1.2.3".into()),
+                None
+            )]
+        );
+        assert_eq!(
+            data.deps,
+            vec![("com.acme".into(), "common".into(), None, None)]
+        );
+        let unclosed = r#"<project><dependencyManagement><dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId></dependency></dependencies>"#;
+        let unclosed_data = parse_pom(unclosed);
+        assert!(unclosed_data.deps.is_empty());
+    }
+
+    #[test]
+    fn rel_workspace_path_normalizes_windows_separators_and_boundaries() {
+        assert_eq!(
+            rel_workspace_path(r"C:\repo", r"C:\repo\mod\pom.xml"),
+            "mod/pom.xml"
+        );
+        assert_eq!(
+            rel_workspace_path(r"C:\repo\", r"C:/repo/mod/pom.xml"),
+            "mod/pom.xml"
+        );
+        assert_eq!(
+            rel_workspace_path(r"C:\repo", r"C:\repo-other\pom.xml"),
+            "C:/repo-other/pom.xml"
+        );
+    }
+
+    #[test]
+    fn child_property_override_and_toml_comments_and_order_work() {
+        let h = openidea_plugin::mock::MockHost::install();
+        h.add_file(
+            "pom.xml",
+            r#"<project>
+                <groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0</version>
+                <properties><dto.version>1.0.0</dto.version></properties>
+                <dependencyManagement><dependencies>
+                    <dependency><groupId>com.acme</groupId><artifactId>dto</artifactId><version>${dto.version}</version></dependency>
+                </dependencies></dependencyManagement>
+            </project>"#,
+        );
+        h.add_file(
+            "svc/pom.xml",
+            r#"<project>
+                <parent><groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                <artifactId>svc</artifactId>
+                <properties><dto.version>2.0.0</dto.version></properties>
+                <dependencies>
+                    <dependency><groupId>com.acme</groupId><artifactId>dto</artifactId></dependency>
+                </dependencies>
+            </project>"#,
+        );
+        h.add_file(
+            "gradle/libs.versions.toml",
+            r#"
+[libraries]
+jackson = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" } # inline comment
+dto = "com.acme:gradle-dto:3.0.0" # pinned
+
+[versions]
+jackson = "2.15.3" # latest
+"#,
+        );
+        let proj = h.invocation().project().unwrap();
+        let deps = collect_project_deps(&proj, &proj.root().unwrap(), &[], None).unwrap();
+        assert_eq!(
+            deps.preferred_versions
+                .get(&("com.acme".into(), "dto".into())),
+            Some(&"2.0.0".into())
+        );
+        assert_eq!(
+            deps.preferred_versions.get(&(
+                "com.fasterxml.jackson.core".into(),
+                "jackson-databind".into()
+            )),
+            Some(&"2.15.3".into())
+        );
+        assert_eq!(
+            deps.preferred_versions
+                .get(&("com.acme".into(), "gradle-dto".into())),
+            Some(&"3.0.0".into())
+        );
+    }
+
+    #[test]
+    fn expand_bom_managed_inherits_parent_bom_and_overrides_props() {
+        let mut cache: HashMap<(String, String, String), Option<PomData>> = HashMap::new();
+        let parent_key = ("com.acme".into(), "bom-parent".into(), "1.0".into());
+        let child_key = ("com.acme".into(), "bom".into(), "1.0".into());
+        cache.insert(
+            parent_key,
+            Some(parse_pom(
+                r#"<project>
+                    <groupId>com.acme</groupId><artifactId>bom-parent</artifactId><version>1.0</version>
+                    <properties><lib.a>1.0</lib.a><lib.b>1.0</lib.b></properties>
+                    <dependencyManagement><dependencies>
+                        <dependency><groupId>com.acme</groupId><artifactId>a</artifactId><version>${lib.a}</version></dependency>
+                        <dependency><groupId>com.acme</groupId><artifactId>b</artifactId><version>${lib.b}</version></dependency>
+                    </dependencies></dependencyManagement>
+                </project>"#,
+            )),
+        );
+        cache.insert(
+            child_key,
+            Some(parse_pom(
+                r#"<project>
+                    <parent><groupId>com.acme</groupId><artifactId>bom-parent</artifactId><version>1.0</version></parent>
+                    <artifactId>bom</artifactId>
+                    <properties><lib.b>2.0</lib.b></properties>
+                </project>"#,
+            )),
+        );
+        let mut out = HashMap::new();
+        let mut loaded = HashSet::new();
+        let mut visited = HashSet::new();
+        expand_bom_managed(
+            "com.acme",
+            "bom",
+            "1.0",
+            &BTreeMap::new(),
+            &[],
+            &mut cache,
+            &mut loaded,
+            &mut visited,
+            0,
+            &mut out,
+        );
+        assert_eq!(
+            out.get(&("com.acme".into(), "a".into())),
+            Some(&"1.0".into())
+        );
+        assert_eq!(
+            out.get(&("com.acme".into(), "b".into())),
+            Some(&"2.0".into())
+        );
+    }
+
+    #[test]
+    fn denied_mvn_does_not_poison_cache_and_denied_javap_stops_immediately() {
+        let h = openidea_plugin::mock::MockHost::install();
+        let proj = h.invocation().project().unwrap();
+        let fp = 0xdead_beef_cafe_babe_u64;
+        FAILED_MVN_FINGERPRINTS.with(|s| s.borrow_mut().remove(&fp));
+        let _ = maven_classpath(&proj, fp, None).unwrap();
+        assert!(!FAILED_MVN_FINGERPRINTS.with(|s| s.borrow().contains(&fp)));
+
+        let err = javap_batch(&proj, "/fake.jar", &["com.acme.Foo".into()]).unwrap_err();
+        assert!(
+            matches!(err, Error::Denied(_)),
+            "expected Denied, got {err:?}"
         );
     }
 }

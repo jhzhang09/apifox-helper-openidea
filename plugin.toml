@@ -1,11 +1,46 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.26"
-description = "从 Java/Kotlin Spring、JAX-RS 源码生成 OpenAPI，预览嵌套响应模型，同步到 Apifox 并调试 HTTP 接口。"
+version = "0.1.27"
+description = """
+从 Java / Kotlin 源码静态生成 OpenAPI 3.0.3 文档，在 OpenIDEA 常驻侧栏中预览嵌套请求/响应模型、调试 HTTP 接口，并一键同步到 Apifox（支持公网与私有化部署）。
+
+### 核心功能
+- **源码静态解析**：识别 Spring MVC、OpenFeign、JAX-RS 与一级自定义组合元注解（`@interface` / `annotation class`），支持控制器继承、泛型继承、跨类路由常量、废弃标记、`@JsonFormat(pattern)` 示例与 `@Validated` 分组必填校验，无需启动后端服务。
+- **完整数据模型**：保留嵌套 DTO、泛型、继承、集合、Map、内部类、Java record、枚举字典说明（`@JsonValue` / `x-apifox-enum`）及循环引用，按需补全 Maven / Gradle 外部依赖模型。
+- **注释自动回退**：优先读取 OpenAPI / Swagger 注解说明，自动回退至 Javadoc / KDoc，覆盖接口、参数、字段、约束与响应。
+- **常驻侧栏与快捷筛选**：按模块 / 包 / Controller 树形浏览与搜索，支持彩色 HTTP 方法标签、快捷筛选（仅看错误 / 隐藏废弃 / 仅看变更 / 方法筛选）、可拖拽分隔条、吸顶操作栏、双击或诊断链接跳转源码、编辑器行标记（Line Markers）与 Endpoints 索引。
+- **Apifox 灵活同步与变更识别**：支持在线选择项目、模块、分支与目录，按多模块映射 Apifox 模块与上传路径前缀；支持按需多选跨 Controller 同步、同步指纹变更标记（`新`/`改`）及同步前接口明细预览，上传前自动重扫校验。
+- **多格式导出与内置调试**：支持导出/复制 OpenAPI JSON / YAML、`.http` 请求文件、Markdown 文档与 TypeScript 类型定义；内置 HTTP 调试支持环境预设、JSON 校验格式化、响应复制、历史记录与按接口隔离草稿。
+
+### 快速开始
+1. 在侧栏打开 **Apifox Helper**（或通过 Find Action 运行 `Apifox Helper: 打开接口侧栏`），点击 **扫描接口** 即可离线预览、导出多种格式或本地调试。
+2. 如需同步到 Apifox，在侧栏 **Apifox 设置** 中配置公网或私有化 API 访问令牌（由系统密钥库保存），选择目标项目（高级选项可在线拉取分支与目录）后右键接口/分组或开启多选上传。
+
+### 兼容性与说明
+- 支持 OpenIDEA `0.1.46+`（插件 API `1.9+`），运行于 WebAssembly 沙箱，本地项目配置与扫描快照相互隔离。
+- 独立开发的社区插件，与 Apifox、OpenIDEA 官方无隶属关系；详细配置、权限说明与兼容边界见 [项目主页](https://github.com/jhzhang09/apifox-helper-openidea)。
+"""
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
-change-notes = "支持 OpenAPI 3 / Java / Kotlin 的 deprecated 解析与侧栏废弃标识；侧栏设置新增两个可独立持久化的显示开关，支持隐藏底部详情面板与顶部错误诊断栏。"
+change-notes = """
+### 0.1.27 (2026-12-27)
+
+#### 新增功能
+- **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹（含关联模型），下次扫描自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关，支持跨 Controller 勾选并批量上传、仅上传变更接口或导出 YAML / `.http`。
+- **在线分支与目录选择 + 上传前明细预览**：在高级同步选项中新增「获取目录与分支」（分支、接口目录、模型目录下拉联动手动 ID），同步确认弹窗补充即将同步的接口清单预览。
+- **多格式导出与快捷复制**：新增 `.http` 请求文件、Markdown 文档与 TypeScript 类型定义（`.d.ts`）的右键导出及单接口快捷复制。
+- **Spring 生态增强**：自动识别 `server.servlet.context-path` / `spring.mvc.servlet.path` 拼入本地调试默认地址；支持一级自定义组合元注解（Java `@interface` / Kotlin `annotation class`）、`@JsonFormat(pattern)` 示例生成与 `@Validated` 分组必填校验。
+- **调试环境预设与编辑增强**：支持保存/切换多个调试环境（Local / Dev / Test）、实时 JSON 语法校验与一键格式化、复制响应内容及最近 8 条调试历史。
+
+#### 界面与交互优化
+- 新增接口树与详情区可拖拽分隔条（支持键盘微调并持久化高度）、吸顶接口操作栏（彩色方法标签 + 复制路径/`.http`/TS/上传/定位）、快捷筛选芯片（仅看错误 / 隐藏废弃 / 仅看变更 / HTTP 方法），并将「Apifox 设置」分层为常用核心区与默认折叠的高级同步选项。
+
+#### 稳定性与安全加固
+- 修复实时编辑合法括号代码触发切片/下溢 panic、WASM 32 位 ZIP 偏移回绕与畸形 `.class` 无界预分配/递归、`private_api_url` 误填 `api.apifox.com` 导致私有令牌跨域名泄漏、Header 键名 `{{secret:` 校验、Windows/祖先 `build` 路径误忽略、选中项目根目录返回 0 接口、Unix 多 JAR classpath 拆分、`javap` 类级注解缩进与非泛型接口继承、Maven 多模块/`test-jar`/BOM/`libs.versions.toml` 解析边界、Kotlin 嵌套无体类/修饰符主构造/无 `@` 嵌套注解/多行表达式体/接口 KDoc、通配符与跨导入覆写匹配、泛型可空缓存隔离、多项目聚焦与 `A→B→A` 草稿/快捷参数同步、在途调试响应隔离与大项目分片超时续期。
+
+完整历史变更见 [CHANGELOG.md](https://github.com/jhzhang09/apifox-helper-openidea/blob/main/CHANGELOG.md)。
+"""
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.9"

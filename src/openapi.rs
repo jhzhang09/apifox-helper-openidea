@@ -32,6 +32,8 @@ pub struct Endpoint {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Export {
@@ -61,6 +63,9 @@ pub struct Scope {
 }
 fn path_matches(target: &str, scope_path: &str) -> bool {
     let prefix = scope_path.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
     target == scope_path
         || (target.starts_with(prefix) && target.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
@@ -560,7 +565,15 @@ fn operation(
         {
             continue;
         }
+        let v_groups = crate::schema::extract_validation_groups(&p.annotations);
+        let pushed_groups = !v_groups.is_empty();
+        if pushed_groups {
+            schemas.push_validation_groups(v_groups);
+        }
         let base = schemas.schema(&ty, declaration);
+        if pushed_groups {
+            schemas.pop_validation_groups();
+        }
         let mut schema = if base.get("$ref").is_some() {
             json!({"allOf":[base]})
         } else {
@@ -758,12 +771,42 @@ fn operation(
     }
     let status = annotation(&m.annotations, "ResponseStatus")
         .and_then(|a| a.value("code").or_else(|| a.value("value")))
-        .map(|s| match s.rsplit('.').next().unwrap_or(&s) {
-            "CREATED" => "201".into(),
-            "NO_CONTENT" => "204".into(),
-            "ACCEPTED" => "202".into(),
-            "OK" => "200".into(),
-            n => n.to_string(),
+        .map(|s| {
+            let token = s.rsplit('.').next().unwrap_or(&s).trim();
+            match token {
+                "OK" => "200".into(),
+                "CREATED" => "201".into(),
+                "ACCEPTED" => "202".into(),
+                "NO_CONTENT" => "204".into(),
+                "PARTIAL_CONTENT" => "206".into(),
+                "MOVED_PERMANENTLY" => "301".into(),
+                "FOUND" => "302".into(),
+                "SEE_OTHER" => "303".into(),
+                "NOT_MODIFIED" => "304".into(),
+                "TEMPORARY_REDIRECT" => "307".into(),
+                "PERMANENT_REDIRECT" => "308".into(),
+                "BAD_REQUEST" => "400".into(),
+                "UNAUTHORIZED" => "401".into(),
+                "FORBIDDEN" => "403".into(),
+                "NOT_FOUND" => "404".into(),
+                "METHOD_NOT_ALLOWED" => "405".into(),
+                "CONFLICT" => "409".into(),
+                "GONE" => "410".into(),
+                "UNPROCESSABLE_ENTITY" => "422".into(),
+                "TOO_MANY_REQUESTS" => "429".into(),
+                "INTERNAL_SERVER_ERROR" => "500".into(),
+                "NOT_IMPLEMENTED" => "501".into(),
+                "BAD_GATEWAY" => "502".into(),
+                "SERVICE_UNAVAILABLE" => "503".into(),
+                "GATEWAY_TIMEOUT" => "504".into(),
+                n if n.len() == 3
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && n.parse::<u16>().is_ok_and(|c| (100..=599).contains(&c)) =>
+                {
+                    n.to_string()
+                }
+                _ => "200".into(),
+            }
         })
         .unwrap_or_else(|| "200".into());
     let descriptions = crate::documentation::response_descriptions(class, m);
@@ -1208,6 +1251,53 @@ fn bound_type_with_broken(
     }
 }
 
+fn normalize_method_key_type(ty: &Type) -> String {
+    let base = match ty.name.as_str() {
+        "int" | "java.lang.Integer" | "Integer" | "kotlin.Int" | "Int" => "int",
+        "long" | "java.lang.Long" | "Long" | "kotlin.Long" => "long",
+        "short" | "java.lang.Short" | "Short" | "kotlin.Short" => "short",
+        "byte" | "java.lang.Byte" | "Byte" | "kotlin.Byte" => "byte",
+        "boolean" | "java.lang.Boolean" | "Boolean" | "kotlin.Boolean" => "boolean",
+        "float" | "java.lang.Float" | "Float" | "kotlin.Float" => "float",
+        "double" | "java.lang.Double" | "Double" | "kotlin.Double" => "double",
+        "char" | "java.lang.Character" | "Character" | "kotlin.Char" | "Char" => "char",
+        "java.lang.String" | "kotlin.String" | "String" => "String",
+        "java.lang.Object" | "kotlin.Any" | "Object" | "Any" => "Object",
+        "java.math.BigDecimal" | "BigDecimal" => "BigDecimal",
+        "java.math.BigInteger" | "BigInteger" => "BigInteger",
+        "java.util.UUID" | "UUID" => "UUID",
+        "java.util.Optional" | "Optional" => "Optional",
+        "java.util.List"
+        | "kotlin.collections.List"
+        | "kotlin.collections.MutableList"
+        | "List" => "List",
+        "java.util.Set" | "kotlin.collections.Set" | "kotlin.collections.MutableSet" | "Set" => {
+            "Set"
+        }
+        "java.util.Map" | "kotlin.collections.Map" | "kotlin.collections.MutableMap" | "Map" => {
+            "Map"
+        }
+        "java.util.Collection"
+        | "kotlin.collections.Collection"
+        | "kotlin.collections.MutableCollection"
+        | "Collection" => "Collection",
+        other => other,
+    };
+    let args = if ty.args.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            ty.args
+                .iter()
+                .map(normalize_method_key_type)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    format!("{base}{args}{}", "[]".repeat(ty.array as usize))
+}
+
 fn method_key(
     m: &Method,
     owner: &Class,
@@ -1218,7 +1308,10 @@ fn method_key(
         m.name.clone(),
         m.params
             .iter()
-            .map(|p| bound_type(&Type::parse(&p.ty), owner, index, bindings).signature())
+            .map(|p| {
+                let bound = bound_type(&Type::parse(&p.ty), owner, index, bindings);
+                normalize_method_key_type(&bound)
+            })
             .collect(),
     )
 }
@@ -1797,7 +1890,22 @@ pub fn generate_with_diagnostics(
     broken_sources: &[source::BrokenSource],
     rule_warnings: &[crate::rules::RuleWarning],
 ) -> Export {
-    let mut schemas = Schemas::with_diagnostics(classes, project, broken_sources, rule_warnings);
+    let meta_classes = collect_meta_annotations(classes);
+    let expanded_classes: Vec<Class> = if meta_classes.is_empty() {
+        Vec::new()
+    } else {
+        classes
+            .iter()
+            .map(|c| expand_class_meta_annotations(c, &meta_classes))
+            .collect()
+    };
+    let effective_classes: &[Class] = if expanded_classes.is_empty() {
+        classes
+    } else {
+        &expanded_classes
+    };
+    let mut schemas =
+        Schemas::with_diagnostics(effective_classes, project, broken_sources, rule_warnings);
     let mut endpoints: Vec<Endpoint> = Vec::new();
     let mut endpoint_meta: Vec<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     let mut operation_ids = BTreeSet::new();
@@ -1805,7 +1913,7 @@ pub fn generate_with_diagnostics(
     // 不同模块的控制器都保留，合并文档只放先扫到的一条。
     let mut route_entries = RouteIndex::new();
     let mut unscoped_warnings: BTreeSet<String> = BTreeSet::new();
-    for c in classes {
+    for c in effective_classes {
         // 仅声明方法映射不会注册 Spring 控制器；注释掉的类和外部 JAR 类不能制造重复路由。
         if c.is_external
             || !scope.accepts_class(c)
@@ -2210,6 +2318,7 @@ pub fn generate_with_diagnostics(
                             operation: op,
                             warnings: Vec::new(),
                             notices: Vec::new(),
+                            fingerprint: String::new(),
                         });
                         endpoint_meta.push((
                             schemas.op_warnings.clone(),
@@ -2366,6 +2475,9 @@ pub fn generate_with_diagnostics(
         ep.warnings = ep_w.into_iter().collect();
         ep.notices = ep_n.into_iter().collect();
     }
+    for ep in &mut endpoints {
+        ep.fingerprint = compute_endpoint_fingerprint(ep, &components, &schema_refs);
+    }
     if !mirrors.is_empty() {
         let referenced: HashSet<String> = {
             let mut visited: HashSet<&str> = HashSet::new();
@@ -2400,4 +2512,175 @@ pub fn generate_with_diagnostics(
         notices: notices.into_iter().collect(),
         rule_prefixes: BTreeMap::new(),
     }
+}
+
+struct MetaAnnotations {
+    by_qualified: HashMap<String, Vec<source::Annotation>>,
+    by_simple: HashMap<String, Vec<source::Annotation>>,
+    ambiguous_simple: HashSet<String>,
+}
+
+impl MetaAnnotations {
+    fn is_empty(&self) -> bool {
+        self.by_qualified.is_empty()
+    }
+    fn lookup(&self, ann: &source::Annotation) -> Option<&[source::Annotation]> {
+        if ann.full_name.contains('.')
+            && let Some(list) = self.by_qualified.get(&ann.full_name)
+        {
+            return Some(list);
+        }
+        if !self.ambiguous_simple.contains(&ann.name) {
+            return self.by_simple.get(&ann.name).map(Vec::as_slice);
+        }
+        None
+    }
+}
+
+fn collect_meta_annotations(classes: &[Class]) -> MetaAnnotations {
+    let mut by_qualified = HashMap::new();
+    let mut by_simple = HashMap::new();
+    let mut ambiguous_simple = HashSet::new();
+    for c in classes {
+        if !c.is_annotation || c.is_external || c.annotations.is_empty() {
+            continue;
+        }
+        let useful: Vec<source::Annotation> = c
+            .annotations
+            .iter()
+            .filter(|a| {
+                !matches!(
+                    a.name.as_str(),
+                    "Target" | "Retention" | "Documented" | "Inherited" | "Repeatable"
+                )
+            })
+            .cloned()
+            .collect();
+        if useful.is_empty() {
+            continue;
+        }
+        let simple = c.name.rsplit('.').next().unwrap_or(&c.name).to_string();
+        by_qualified.insert(c.qualified(), useful.clone());
+        match by_simple.entry(simple) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                ambiguous_simple.insert(entry.key().clone());
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(useful);
+            }
+        }
+    }
+    MetaAnnotations {
+        by_qualified,
+        by_simple,
+        ambiguous_simple,
+    }
+}
+
+fn expand_meta_list(
+    anns: &[source::Annotation],
+    meta: &MetaAnnotations,
+) -> Vec<source::Annotation> {
+    let mut out = anns.to_vec();
+    let present: HashSet<String> = anns.iter().map(|a| a.name.clone()).collect();
+    let mut added: Vec<source::Annotation> = Vec::new();
+    for ann in anns {
+        let Some(expanded) = meta.lookup(ann) else {
+            continue;
+        };
+        let forwarded_values = ann.values("value");
+        let forwarded_paths = ann.values("path");
+        for target in expanded {
+            if present.contains(&target.name) || added.iter().any(|a| a.name == target.name) {
+                continue;
+            }
+            let mut cloned = target.clone();
+            if matches!(
+                cloned.name.as_str(),
+                "RequestMapping"
+                    | "GetMapping"
+                    | "PostMapping"
+                    | "PutMapping"
+                    | "DeleteMapping"
+                    | "PatchMapping"
+                    | "Path"
+            ) {
+                let has_explicit =
+                    !cloned.values("value").is_empty() || !cloned.values("path").is_empty();
+                if !has_explicit {
+                    if !forwarded_values.is_empty() {
+                        cloned.args.insert("value".into(), forwarded_values.clone());
+                    } else if !forwarded_paths.is_empty() {
+                        cloned.args.insert("path".into(), forwarded_paths.clone());
+                    }
+                }
+            }
+            added.push(cloned);
+        }
+    }
+    out.extend(added);
+    out
+}
+
+fn expand_class_meta_annotations(class: &Class, meta: &MetaAnnotations) -> Class {
+    let mut c = class.clone();
+    if c.is_annotation || c.is_external {
+        return c;
+    }
+    c.annotations = expand_meta_list(&class.annotations, meta);
+    for m in &mut c.methods {
+        m.annotations = expand_meta_list(&m.annotations, meta);
+    }
+    c
+}
+
+fn fnv1a_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn compute_endpoint_fingerprint(
+    ep: &Endpoint,
+    components: &BTreeMap<String, Value>,
+    schema_refs: &HashMap<&str, Vec<&str>>,
+) -> String {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: Vec<&str> = Vec::new();
+    let mut op_refs = Vec::new();
+    collect_direct_refs(&ep.operation, &mut op_refs);
+    for r in op_refs {
+        if visited.insert(r) {
+            queue.push(r);
+        }
+    }
+    while let Some(curr) = queue.pop() {
+        if let Some(nexts) = schema_refs.get(curr) {
+            for &next in nexts {
+                if visited.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+    }
+    let mut h = 0xcbf29ce484222325u64;
+    fnv1a_bytes(&mut h, ep.method.as_bytes());
+    fnv1a_bytes(&mut h, b"\n");
+    fnv1a_bytes(&mut h, ep.path.as_bytes());
+    fnv1a_bytes(&mut h, b"\n");
+    if let Ok(op_json) = serde_json::to_string(&ep.operation) {
+        fnv1a_bytes(&mut h, op_json.as_bytes());
+    }
+    for sname in visited {
+        if let Some(schema) = components.get(sname) {
+            fnv1a_bytes(&mut h, b"\n");
+            fnv1a_bytes(&mut h, sname.as_bytes());
+            fnv1a_bytes(&mut h, b":");
+            if let Ok(s_json) = serde_json::to_string(schema) {
+                fnv1a_bytes(&mut h, s_json.as_bytes());
+            }
+        }
+    }
+    format!("{h:016x}")
 }

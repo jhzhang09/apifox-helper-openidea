@@ -1,5 +1,34 @@
 # 更新记录
 
+## 0.1.27 — 2026-12-27
+
+### 新增功能
+
+- **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹（覆盖方法、路径、操作与传递引用模型），下次扫描自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关（默认视图保持零复选框），支持跨 Controller 勾选并批量上传、仅上传变更接口或导出 YAML / `.http`。
+- **在线分支与目录选择 + 上传前明细预览**：基于官方协议核对新增 `list-targets`（`sprint-branches`、`api-detail-folders`、`api-schema-folders`），在高级同步选项提供在线下拉选择并联动原有数字 ID 输入框；同步确认弹窗补充即将同步的接口明细预览。
+- **多格式导出与快捷复制**：新增 `.http` 请求文件（`apifox-requests.http`）、Markdown 文档（`apifox-endpoints.md`）与 TypeScript 类型定义（`apifox-types.d.ts`）的导出格式及单接口快捷复制。
+- **Spring 生态增强**：自动将 `server.servlet.context-path` 与 `spring.mvc.servlet.path` 拼入本地调试默认地址（不影响导出路径）；支持一级自定义组合元注解（Java `@interface` / Kotlin `annotation class`）、`@JsonFormat(pattern)` 示例生成及 `@Validated` 分组必填校验。
+- **调试环境预设与编辑增强**：支持保存/切换/删除多个调试环境（前置 URL 与默认请求头，保持 `{{secret:` 与控制字符防护）、实时 JSON 语法校验提示与一键格式化、复制响应内容及最近 8 条调试历史记录。
+
+### 界面与交互优化
+
+- 新增接口树与详情区可拖拽分隔条（支持鼠标拖拽与上下方向键微调，通过 `ui:prefs` 跨重启持久化高度）。
+- 新增吸顶接口操作栏（彩色 HTTP 方法标签、完整路径、变更徽章及复制路径 / `.http` / TS / 上传 / 定位快捷按钮），切换详情标签页时始终可见。
+- 搜索框下方新增快捷筛选栏（`仅看错误`、`隐藏废弃`、`仅看变更`、HTTP 方法下拉），配合彩色方法标签提升大项目扫读效率。
+- 「Apifox 设置」抽屉分层为默认展开的核心区（访问令牌、同步项目、模块映射）与默认折叠的高级同步选项（私服地址、在线分支/目录、模块 ID、覆盖策略、文档标题）。
+- 更新市场 `description` 与 `change-notes` 为结构化 GFM Markdown（保持 `engines.openidea = "^1.9"` 兼容老版本 OpenIDEA）。
+
+### 稳定性与安全加固
+
+- 修复实时编辑括号平衡但未完成代码触发切片越界 / `usize` 下溢 panic，以及空块注释 `/**/` 产生 `"/"` 文档。
+- 修复 `classfile.rs` 中 WASM 32 位 ZIP 偏移回绕、畸形 `.class` 无界预分配与无界递归，以及 `parse_javap_block` 类级注解缩进（`2`）与非泛型接口继承丢失。
+- 拒绝将公网 `api.apifox.com` 填入 `private_api_url` 以防止私有化令牌跨域名发送，并在请求头校验中同步拦截键名 `{{secret:` 及控制字符。
+- 统一 Windows `\` 与路径边界归一化，修复项目祖先目录含 `build` / `target` 误忽略配置与构建文件、Project View 选中项目根目录返回 0 接口、Unix 多 JAR classpath 误按 `;` 拆分。
+- 修复多批次上传中途取消丢失已完成摘要、`debug` 命令取消请求体弹窗仍继续发送、`mvn`/`javap` 权限拒绝污染缓存或重复重试。
+- 修复 Maven `<dependencyManagement>` `test-jar` 污染主依赖、多/未闭合 `<dependencyManagement>` 泄漏、子模块属性覆盖、BOM `<parent>` 继承及 `libs.versions.toml` 行尾注释与段序问题。
+- 修复 Kotlin 无体嵌套 `data class`、带注解/`constructor` 主构造、尾随逗号/vararg、无 `@` 嵌套注解、多行 `=` 表达式体、接口返回类型吞 KDoc、默认参数 `<` 比较符、无参枚举构造 `@JsonValue`、Java `?` 与 Kotlin `out`/`in`/`*` 通配符、跨导入覆写匹配、泛型可空缓存隔离、`ConcurrentHashMap`/`TreeMap`、raw 泛型基类、`@Min(1L)`、`@ResponseStatus` 枚举映射与返回类型注解剥离。
+- 修复跨项目 `open-panel`/`debug` 焦点丢失与 `focus-ack` 清理、`cursor_endpoint_id` 优先查快照、A→B→A `activeEndpointIndex` 与快捷参数同步、未改动接口不污染 `debugDrafts`、在途调试响应隔离、分片 `context` 超时续期、空扫描重置调试表单、自定义 URL origin 保留与过期取消提示样式。
+
 ## 0.1.26 — 2026-12-23
 
 - 支持 OpenAPI 3 / Java / Kotlin 废弃标记解析与展示：支持 `@Operation(deprecated = true)`、`@Parameter(deprecated = true)`（含 `@Parameters` 与 `@Operation(parameters = ...)`）、`@Schema(deprecated = true)`、方法/控制器/参数/模型/枚举/字段级 `@Deprecated` 以及裸 Javadoc `@deprecated` 标签；展开的 Query DTO 与表单字段同步透传废弃状态；侧栏接口树为废弃接口添加删除线与提示，详情与参数约束栏展示废弃标记。

@@ -106,7 +106,8 @@ impl ZipIndex {
             return None;
         }
         let lfh = entry.local_header_offset as usize;
-        if lfh + 30 > bytes.len() || bytes[lfh..lfh + 4] != *b"PK\x03\x04" {
+        let lfh_end = lfh.checked_add(30)?;
+        if lfh_end > bytes.len() || bytes.get(lfh..lfh + 4) != Some(b"PK\x03\x04") {
             return None;
         }
         let name_len = le_u16(bytes, lfh + 26)? as usize;
@@ -464,9 +465,13 @@ impl<'a> ClassReader<'a> {
     fn f64(&mut self) -> Option<f64> {
         self.i64().map(|v| f64::from_bits(v as u64))
     }
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
     fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
-        let s = self.bytes.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let s = self.bytes.get(self.pos..end)?;
+        self.pos = end;
         Some(s)
     }
     fn skip(&mut self, len: usize) -> Option<()> {
@@ -535,7 +540,14 @@ fn format_internal_qualified(internal: &str) -> String {
     }
 }
 
-fn parse_type_args(mut s: &str) -> Option<(Vec<String>, &str)> {
+const MAX_SIG_DEPTH: usize = 64;
+const MAX_ANN_DEPTH: usize = 64;
+const MAX_INITIAL_CAPACITY: usize = 64;
+
+fn parse_type_args(mut s: &str, depth: usize) -> Option<(Vec<String>, &str)> {
+    if depth >= MAX_SIG_DEPTH {
+        return None;
+    }
     s = s.strip_prefix('<')?;
     let mut args = Vec::new();
     while !s.starts_with('>') {
@@ -543,15 +555,15 @@ fn parse_type_args(mut s: &str) -> Option<(Vec<String>, &str)> {
             args.push("?".to_string());
             s = rest;
         } else if let Some(rest) = s.strip_prefix('+') {
-            let (ty, next) = parse_type_sig(rest)?;
+            let (ty, next) = parse_type_sig_depth(rest, depth + 1)?;
             args.push(ty);
             s = next;
         } else if let Some(rest) = s.strip_prefix('-') {
-            let (ty, next) = parse_type_sig(rest)?;
+            let (ty, next) = parse_type_sig_depth(rest, depth + 1)?;
             args.push(ty);
             s = next;
         } else {
-            let (ty, next) = parse_type_sig(s)?;
+            let (ty, next) = parse_type_sig_depth(s, depth + 1)?;
             args.push(ty);
             s = next;
         }
@@ -559,7 +571,10 @@ fn parse_type_args(mut s: &str) -> Option<(Vec<String>, &str)> {
     Some((args, &s[1..]))
 }
 
-fn parse_class_type_sig(mut s: &str) -> Option<(String, &str)> {
+fn parse_class_type_sig(mut s: &str, depth: usize) -> Option<(String, &str)> {
+    if depth >= MAX_SIG_DEPTH {
+        return None;
+    }
     s = s.strip_prefix('L')?;
     let mut end = 0;
     for (i, ch) in s.char_indices() {
@@ -575,7 +590,7 @@ fn parse_class_type_sig(mut s: &str) -> Option<(String, &str)> {
     s = &s[end..];
     let mut args = Vec::new();
     if s.starts_with('<') {
-        let (parsed_args, rest) = parse_type_args(s)?;
+        let (parsed_args, rest) = parse_type_args(s, depth + 1)?;
         args = parsed_args;
         s = rest;
     }
@@ -594,7 +609,7 @@ fn parse_class_type_sig(mut s: &str) -> Option<(String, &str)> {
         name.push_str(&inner_s[..inner_end].replace('$', "."));
         inner_s = &inner_s[inner_end..];
         if inner_s.starts_with('<') {
-            let (parsed_args, rest) = parse_type_args(inner_s)?;
+            let (parsed_args, rest) = parse_type_args(inner_s, depth + 1)?;
             args = parsed_args;
             inner_s = rest;
         } else {
@@ -609,7 +624,14 @@ fn parse_class_type_sig(mut s: &str) -> Option<(String, &str)> {
     Some((name, s))
 }
 
-fn parse_type_sig(mut s: &str) -> Option<(String, &str)> {
+fn parse_type_sig(s: &str) -> Option<(String, &str)> {
+    parse_type_sig_depth(s, 0)
+}
+
+fn parse_type_sig_depth(mut s: &str, depth: usize) -> Option<(String, &str)> {
+    if depth >= MAX_SIG_DEPTH {
+        return None;
+    }
     let mut array_dim = 0usize;
     while let Some(rest) = s.strip_prefix('[') {
         array_dim += 1;
@@ -629,7 +651,7 @@ fn parse_type_sig(mut s: &str) -> Option<(String, &str)> {
             let semi = s.find(';')?;
             (s[1..semi].to_string(), &s[semi + 1..])
         }
-        b'L' => parse_class_type_sig(s)?,
+        b'L' => parse_class_type_sig(s, depth + 1)?,
         _ => return None,
     };
     for _ in 0..array_dim {
@@ -653,7 +675,7 @@ fn skip_formal_type_params(mut s: &str) -> Option<(Vec<String>, &str)> {
                 s = rest;
                 continue;
             }
-            let (_, next) = parse_type_sig(rest)?;
+            let (_, next) = parse_type_sig_depth(rest, 1)?;
             s = next;
         }
     }
@@ -662,11 +684,11 @@ fn skip_formal_type_params(mut s: &str) -> Option<(Vec<String>, &str)> {
 
 fn parse_class_signature(sig: &str) -> Option<(Vec<String>, Option<String>, Vec<String>)> {
     let (generics, mut rest) = skip_formal_type_params(sig)?;
-    let (super_sig, next) = parse_class_type_sig(rest)?;
+    let (super_sig, next) = parse_class_type_sig(rest, 0)?;
     rest = next;
     let mut interfaces = Vec::new();
     while !rest.is_empty() {
-        let (iface, next) = parse_class_type_sig(rest)?;
+        let (iface, next) = parse_class_type_sig(rest, 0)?;
         interfaces.push(iface);
         rest = next;
     }
@@ -701,7 +723,14 @@ enum ElementValue {
     Array(Vec<ElementValue>),
 }
 
-fn parse_element_value(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<ElementValue> {
+fn parse_element_value(
+    r: &mut ClassReader<'_>,
+    cp: &[CpEntry],
+    depth: usize,
+) -> Option<ElementValue> {
+    if depth >= MAX_ANN_DEPTH {
+        return None;
+    }
     let tag = r.u8()?;
     match tag {
         b's' => {
@@ -771,12 +800,15 @@ fn parse_element_value(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<Elemen
             let (ty, _) = parse_type_sig(desc)?;
             Some(ElementValue::Scalar(ty))
         }
-        b'@' => parse_annotation_entry(r, cp).map(ElementValue::Nested),
+        b'@' => parse_annotation_entry(r, cp, depth + 1).map(ElementValue::Nested),
         b'[' => {
             let num = r.u16()? as usize;
-            let mut items = Vec::with_capacity(num);
+            if num > r.remaining() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(num.min(MAX_INITIAL_CAPACITY));
             for _ in 0..num {
-                items.push(parse_element_value(r, cp)?);
+                items.push(parse_element_value(r, cp, depth + 1)?);
             }
             Some(ElementValue::Array(items))
         }
@@ -784,7 +816,10 @@ fn parse_element_value(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<Elemen
     }
 }
 
-fn push_element_value(ann: &mut Annotation, key: &str, val: ElementValue) {
+fn push_element_value(ann: &mut Annotation, key: &str, val: ElementValue, depth: usize) {
+    if depth >= MAX_ANN_DEPTH {
+        return;
+    }
     match val {
         ElementValue::Scalar(s) => {
             ann.args.entry(key.to_string()).or_default().push(s);
@@ -794,13 +829,20 @@ fn push_element_value(ann: &mut Annotation, key: &str, val: ElementValue) {
         }
         ElementValue::Array(items) => {
             for item in items {
-                push_element_value(ann, key, item);
+                push_element_value(ann, key, item, depth + 1);
             }
         }
     }
 }
 
-fn parse_annotation_entry(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<Annotation> {
+fn parse_annotation_entry(
+    r: &mut ClassReader<'_>,
+    cp: &[CpEntry],
+    depth: usize,
+) -> Option<Annotation> {
+    if depth >= MAX_ANN_DEPTH {
+        return None;
+    }
     let type_idx = r.u16()?;
     let type_desc = cp_utf8(cp, type_idx)?;
     let (full_name, _) = parse_type_sig(type_desc)?;
@@ -821,8 +863,8 @@ fn parse_annotation_entry(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<Ann
     for _ in 0..num_pairs {
         let name_idx = r.u16()?;
         let key = cp_utf8(cp, name_idx)?.to_string();
-        let val = parse_element_value(r, cp)?;
-        push_element_value(&mut ann, &key, val);
+        let val = parse_element_value(r, cp, depth + 1)?;
+        push_element_value(&mut ann, &key, val, depth + 1);
     }
     Some(ann)
 }
@@ -830,9 +872,12 @@ fn parse_annotation_entry(r: &mut ClassReader<'_>, cp: &[CpEntry]) -> Option<Ann
 fn parse_annotations_attr(attr_bytes: &[u8], cp: &[CpEntry]) -> Option<Vec<Annotation>> {
     let mut r = ClassReader::new(attr_bytes);
     let count = r.u16()? as usize;
-    let mut out = Vec::with_capacity(count);
+    if count > r.remaining() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY));
     for _ in 0..count {
-        out.push(parse_annotation_entry(&mut r, cp)?);
+        out.push(parse_annotation_entry(&mut r, cp, 0)?);
     }
     Some(out)
 }
@@ -1336,14 +1381,19 @@ fn parse_javap_block(block: &str) -> Option<Class> {
     if let Some(end_idx) = body_end {
         let mut i = end_idx + 1;
         while i < lines.len() {
-            let trimmed = lines[i].trim();
+            let line = lines[i];
+            if line.starts_with(' ') || line.starts_with('\t') {
+                i += 1;
+                continue;
+            }
+            let trimmed = line.trim();
             if trimmed.starts_with("Signature:")
                 && let Some((_, comment)) = trimmed.split_once("//")
             {
                 class_sig = Some(comment.trim().to_string());
                 i += 1;
             } else if trimmed == "RuntimeVisibleAnnotations:" {
-                let (anns, next_i) = parse_javap_annotations(&lines, i + 1, 4);
+                let (anns, next_i) = parse_javap_annotations(&lines, i + 1, 2);
                 class_anns.extend(anns);
                 i = next_i;
             } else {
@@ -1371,11 +1421,28 @@ fn parse_javap_block(block: &str) -> Option<Class> {
             }
             interfaces = ifaces;
         }
-    } else if !is_interface
-        && let Some(sup) = super_internal.as_deref().map(format_internal_qualified)
-        && !skip_jdk_base(&sup)
-    {
-        bases.push(sup);
+    } else if is_interface {
+        if let Some(decl) = header_decl {
+            let (_, parsed_ifaces) = parse_javap_header_supertypes(decl, true);
+            for iface in parsed_ifaces {
+                if !skip_jdk_base(&iface) {
+                    bases.push(iface);
+                }
+            }
+        }
+    } else {
+        if let Some(sup) = super_internal.as_deref().map(format_internal_qualified)
+            && !skip_jdk_base(&sup)
+        {
+            bases.push(sup);
+        }
+        if let Some(decl) = header_decl {
+            let (_, parsed_ifaces) = parse_javap_header_supertypes(decl, false);
+            interfaces = parsed_ifaces
+                .into_iter()
+                .filter(|iface| !skip_jdk_base(iface))
+                .collect();
+        }
     }
 
     let mut fields = Vec::new();
@@ -1664,4 +1731,83 @@ fn split_javap_array(s: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+fn parse_javap_header_supertypes(decl: &str, is_interface: bool) -> (Option<String>, Vec<String>) {
+    let decl = decl.trim().trim_end_matches('{').trim();
+    let strip_generic = |s: &str| -> String {
+        let s = s.trim();
+        let base = s.split('<').next().unwrap_or(s).trim();
+        base.split_whitespace().last().unwrap_or(base).to_string()
+    };
+    let split_top_commas = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let item = strip_generic(&s[start..idx]);
+                    if !item.is_empty() {
+                        out.push(item);
+                    }
+                    start = idx + 1;
+                }
+                _ => (),
+            }
+        }
+        let tail = strip_generic(&s[start..]);
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        out
+    };
+    let find_kw = |text: &str, kw: &str| -> Option<usize> {
+        let mut depth = 0usize;
+        let bytes = text.as_bytes();
+        let kw_bytes = kw.as_bytes();
+        let mut i = 0;
+        while i + kw_bytes.len() <= bytes.len() {
+            match bytes[i] {
+                b'<' => depth += 1,
+                b'>' => depth = depth.saturating_sub(1),
+                _ if depth == 0 && &bytes[i..i + kw_bytes.len()] == kw_bytes => {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    let next_ok = i + kw_bytes.len() == bytes.len()
+                        || bytes[i + kw_bytes.len()].is_ascii_whitespace();
+                    if prev_ok && next_ok {
+                        return Some(i);
+                    }
+                }
+                _ => (),
+            }
+            i += 1;
+        }
+        None
+    };
+    let ext_pos = find_kw(decl, "extends");
+    let imp_pos = find_kw(decl, "implements");
+    if is_interface {
+        if let Some(pos) = ext_pos {
+            let start = pos + "extends".len();
+            let end = imp_pos.filter(|&p| p > start).unwrap_or(decl.len());
+            return (None, split_top_commas(&decl[start..end]));
+        }
+        return (None, Vec::new());
+    }
+    let sup = ext_pos.and_then(|pos| {
+        let start = pos + "extends".len();
+        let end = imp_pos.filter(|&p| p > start).unwrap_or(decl.len());
+        let name = strip_generic(&decl[start..end]);
+        (!name.is_empty()).then_some(name)
+    });
+    let ifaces = imp_pos
+        .map(|pos| {
+            let start = pos + "implements".len();
+            split_top_commas(&decl[start..])
+        })
+        .unwrap_or_default();
+    (sup, ifaces)
 }

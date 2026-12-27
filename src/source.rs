@@ -119,6 +119,7 @@ pub struct Class {
     pub enum_items: Vec<EnumVariant>,
     pub enum_constructors: Vec<EnumConstructor>,
     pub is_interface: bool,
+    pub is_annotation: bool,
     pub is_external: bool,
 }
 #[derive(Clone, Debug, Default)]
@@ -214,7 +215,7 @@ pub(crate) fn lex_with_mode(source: &str, kotlin: bool) -> Vec<Token> {
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let doc = bytes.get(i + 2) == Some(&b'*');
+            let doc = bytes.get(i + 2) == Some(&b'*') && bytes.get(i + 3) != Some(&b'/');
             i += 2;
             if kotlin {
                 let mut depth = 1usize;
@@ -371,15 +372,53 @@ pub fn paired(ts: &[Token], start: usize) -> usize {
     }
     ts.len()
 }
+fn looks_like_generic_args(ts: &[Token], open: usize, close: usize) -> bool {
+    if close <= open + 1 || close >= ts.len() {
+        return false;
+    }
+    let mut i = open + 1;
+    while i < close {
+        let tok = t(ts, i);
+        if matches!(
+            tok,
+            "=" | ";" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "+" | "-" | "/" | "%" | "{" | "}"
+        ) {
+            return false;
+        }
+        if matches!(tok, "(" | "[") {
+            let end = paired(ts, i);
+            if end >= close {
+                return false;
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
 pub fn split<'a>(ts: &'a [Token], delimiter: &str) -> Vec<&'a [Token]> {
+    if ts.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
     while i < ts.len() {
-        if matches!(t(ts, i), "(" | "{" | "[" | "<") {
+        let tok = t(ts, i);
+        if matches!(tok, "(" | "{" | "[") {
             i = paired(ts, i) + 1;
             continue;
         }
-        if t(ts, i) == delimiter {
+        if tok == "<" {
+            let end = paired(ts, i);
+            if end < ts.len() && looks_like_generic_args(ts, i, end) {
+                i = end + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if tok == delimiter {
             out.push(&ts[start..i]);
             start = i + 1;
         }
@@ -390,6 +429,27 @@ pub fn split<'a>(ts: &'a [Token], delimiter: &str) -> Vec<&'a [Token]> {
 }
 fn joined(ts: &[Token]) -> String {
     ts.iter().map(|x| x.text.as_str()).collect()
+}
+fn joined_type(ts: &[Token]) -> String {
+    let clean = without_type_annotations(ts);
+    let mut out = String::new();
+    for (idx, tok) in clean.iter().enumerate() {
+        let cur = tok.text.as_str();
+        if idx > 0 {
+            let prev = clean[idx - 1].text.as_str();
+            let need_space = (matches!(prev, "out" | "in" | "extends" | "super")
+                && cur
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_'))
+                || (prev == "?" && matches!(cur, "extends" | "super"));
+            if need_space {
+                out.push(' ');
+            }
+        }
+        out.push_str(cur);
+    }
+    out
 }
 fn without_type_annotations(ts: &[Token]) -> Vec<Token> {
     let mut clean = Vec::new();
@@ -502,6 +562,48 @@ fn unwrap_array_values(values: &[Token]) -> &[Token] {
     values
 }
 
+fn parse_kotlin_nested_annotation(elem: &[Token]) -> Option<Annotation> {
+    if elem.len() < 3 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut name = t(elem, i);
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    i += 1;
+    while t(elem, i) == "." {
+        let next = t(elem, i + 1);
+        if !next
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return None;
+        }
+        name = next;
+        i += 2;
+    }
+    if !name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    if t(elem, i) != "(" || paired(elem, i) + 1 != elem.len() {
+        return None;
+    }
+    let mut synthetic = Vec::with_capacity(elem.len() + 1);
+    synthetic.push(Token {
+        text: "@".into(),
+        line: elem[0].line,
+    });
+    synthetic.extend_from_slice(elem);
+    let (child, child_end) = parse_annotation(&synthetic, 0);
+    (child_end == synthetic.len()).then_some(child)
+}
+
 fn parse_annotation(ts: &[Token], start: usize) -> (Annotation, usize) {
     let mut i = start + 1;
     let mut name = t(ts, i).to_string();
@@ -530,6 +632,9 @@ fn parse_annotation(ts: &[Token], start: usize) -> (Annotation, usize) {
     if t(ts, i) == "(" {
         let end = paired(ts, i);
         for part in split(&ts[i + 1..end], ",") {
+            if part.is_empty() {
+                continue;
+            }
             let mut eq = None;
             let mut p = 0;
             while p < part.len() {
@@ -567,6 +672,10 @@ fn parse_annotation(ts: &[Token], start: usize) -> (Annotation, usize) {
                     }
                     continue;
                 }
+                if let Some(child) = parse_kotlin_nested_annotation(elem) {
+                    nested.push(child);
+                    continue;
+                }
                 if let (Some(v), is_expr) = parse_annotation_elem(elem) {
                     vals.push(v);
                     item_expr.push(is_expr);
@@ -577,20 +686,24 @@ fn parse_annotation(ts: &[Token], start: usize) -> (Annotation, usize) {
                 a.expressions.insert(key.clone());
             }
             if !item_expr.is_empty() {
-                a.item_exprs.insert(key.clone(), item_expr);
+                a.item_exprs
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(item_expr);
             }
             if !nested.is_empty() {
-                a.nested.insert(key.clone(), nested);
+                a.nested.entry(key.clone()).or_default().extend(nested);
             }
-            a.args.insert(key, vals);
+            a.args.entry(key).or_default().extend(vals);
         }
         i = end + 1;
     }
     (a, i)
 }
 fn doc(s: &str) -> String {
-    s.trim_start_matches("/**")
-        .trim_end_matches("*/")
+    let s = s.strip_prefix("/**").unwrap_or(s);
+    let inner = s.strip_suffix("*/").unwrap_or(s);
+    inner
         .lines()
         .map(|s| s.trim().trim_start_matches('*').trim())
         .collect::<Vec<_>>()
@@ -626,7 +739,7 @@ fn prefix(ts: &[Token], mut i: usize) -> (Vec<Annotation>, String, usize) {
         if t(ts, i).starts_with("/**") {
             docs.push(doc(t(ts, i)));
             i += 1;
-        } else if t(ts, i) == "@" {
+        } else if t(ts, i) == "@" && t(ts, i + 1) != "interface" {
             let (a, n) = parse_annotation(ts, i);
             anns.push(a);
             i = n;
@@ -688,7 +801,7 @@ fn field(ts: &[Token], kotlin: bool) -> Option<Field> {
         let colon = rest.iter().position(|x| x.text == ":")?;
         (
             t(rest, 0).trim_matches('`').to_string(),
-            joined(&rest[colon + 1..]),
+            joined_type(&rest[colon + 1..]),
         )
     } else {
         let pos = rest.iter().rposition(|x| {
@@ -699,7 +812,11 @@ fn field(ts: &[Token], kotlin: bool) -> Option<Field> {
         })?;
         (
             t(rest, pos).to_string(),
-            format!("{}{}", joined(&rest[..pos]), joined(&rest[pos + 1..])),
+            format!(
+                "{}{}",
+                joined_type(&rest[..pos]),
+                joined_type(&rest[pos + 1..])
+            ),
         )
     };
     Some(Field {
@@ -1051,6 +1168,10 @@ fn parse_enum_variant_methods(
             par += 1;
         }
         if t(tokens, par) == "(" {
+            if par == 0 {
+                m = paired(tokens, par) + 1;
+                continue;
+            }
             let end = paired(tokens, par);
             let name = t(tokens, par - 1).to_string();
             let mut after = end + 1;
@@ -1375,8 +1496,12 @@ fn parse_tokens(
             continue;
         }
         let mut cstart = n;
-        if matches!(t(ts, cstart), "data" | "enum" | "annotation" | "sealed")
-            && t(ts, cstart + 1) == "class"
+        let is_java_annotation = t(ts, cstart) == "@" && t(ts, cstart + 1) == "interface";
+        let is_kotlin_annotation =
+            kotlin && t(ts, cstart) == "annotation" && t(ts, cstart + 1) == "class";
+        if is_java_annotation
+            || (matches!(t(ts, cstart), "data" | "enum" | "annotation" | "sealed")
+                && t(ts, cstart + 1) == "class")
         {
             cstart += 1;
         }
@@ -1397,6 +1522,7 @@ fn parse_tokens(
             path: path.into(),
             annotations: a,
             doc: d,
+            is_annotation: is_java_annotation || is_kotlin_annotation,
             ..Default::default()
         };
         let is_enum = t(ts, cstart) == "enum" || t(ts, cstart.saturating_sub(1)) == "enum";
@@ -1414,6 +1540,27 @@ fn parse_tokens(
                 .filter_map(|v| parse_generic_param_name(v, kotlin))
                 .collect();
             p = e + 1;
+        }
+        if kotlin {
+            let mut cp = p;
+            loop {
+                if t(ts, cp).starts_with("/**") {
+                    cp += 1;
+                } else if t(ts, cp) == "@" {
+                    let (_, next) = parse_annotation(ts, cp);
+                    cp = next.max(cp + 1);
+                } else if matches!(t(ts, cp), "public" | "private" | "protected" | "internal") {
+                    cp += 1;
+                } else {
+                    break;
+                }
+            }
+            if t(ts, cp) == "constructor" {
+                cp += 1;
+            }
+            if t(ts, cp) == "(" {
+                p = cp;
+            }
         }
         if t(ts, p) == "(" {
             let e = paired(ts, p);
@@ -1543,11 +1690,54 @@ fn parse_tokens(
                         || (t(ts, n) == "data" && t(ts, n + 1) == "class")))
             {
                 let mut e = n;
-                while e < body_end && t(ts, e) != "{" {
-                    e += 1;
+                let header_line = ts[n].line;
+                if kotlin {
+                    while e < body_end && t(ts, e) != "{" && t(ts, e) != ";" {
+                        let tok = t(ts, e);
+                        if matches!(tok, "(" | "<") {
+                            e = paired(ts, e) + 1;
+                            continue;
+                        }
+                        if e > n
+                            && ts[e].line > header_line
+                            && (tok.starts_with("/**")
+                                || matches!(
+                                    tok,
+                                    "@" | "class"
+                                        | "data"
+                                        | "interface"
+                                        | "object"
+                                        | "companion"
+                                        | "fun"
+                                        | "val"
+                                        | "var"
+                                        | "override"
+                                        | "private"
+                                        | "public"
+                                        | "protected"
+                                        | "internal"
+                                        | "abstract"
+                                        | "open"
+                                        | "suspend"
+                                        | "init"
+                                        | "constructor"
+                                ))
+                        {
+                            break;
+                        }
+                        e += 1;
+                    }
+                } else {
+                    while e < body_end && t(ts, e) != "{" {
+                        e += 1;
+                    }
                 }
-                let end = if e < body_end {
+                let end = if e < body_end && t(ts, e) == "{" {
                     paired(ts, e) + 1
+                } else if e < body_end && t(ts, e) == ";" {
+                    e + 1
+                } else if kotlin {
+                    e.max(n + 1)
                 } else {
                     body_end
                 };
@@ -1657,6 +1847,10 @@ fn parse_tokens(
                 par += 1;
             }
             if t(ts, par) == "(" {
+                if par <= n {
+                    m = paired(ts, par) + 1;
+                    continue;
+                }
                 let end = paired(ts, par);
                 let name = t(ts, par - 1).to_string();
                 let mut method_generics = Vec::new();
@@ -1681,6 +1875,10 @@ fn parse_tokens(
                         }
                     }
                 }
+                if !kotlin && par <= java_ret_start {
+                    m = paired(ts, par) + 1;
+                    continue;
+                }
                 let mut after = end + 1;
                 let ty = if kotlin {
                     if t(ts, after) == ":" {
@@ -1689,16 +1887,45 @@ fn parse_tokens(
                         while after < body_end
                             && !matches!(t(ts, after), "{" | "=" | ";")
                             && !(ts[after].line > ts[end].line
-                                && matches!(t(ts, after), "@" | "fun" | "override"))
+                                && (t(ts, after).starts_with("/**")
+                                    || matches!(
+                                        t(ts, after),
+                                        "@" | "fun"
+                                            | "override"
+                                            | "suspend"
+                                            | "public"
+                                            | "private"
+                                            | "protected"
+                                            | "internal"
+                                            | "abstract"
+                                            | "open"
+                                            | "val"
+                                            | "var"
+                                            | "companion"
+                                            | "class"
+                                            | "data"
+                                            | "interface"
+                                            | "object"
+                                            | "where"
+                                            | "init"
+                                            | "constructor"
+                                    )))
                         {
+                            if matches!(t(ts, after), "<" | "(") {
+                                let close = paired(ts, after);
+                                if close < body_end {
+                                    after = close + 1;
+                                    continue;
+                                }
+                            }
                             after += 1;
                         }
-                        joined(&ts[s..after])
+                        joined_type(&ts[s..after])
                     } else {
                         "Unit".into()
                     }
                 } else {
-                    joined(&ts[java_ret_start..par - 1])
+                    joined_type(&ts[java_ret_start..par - 1])
                 };
                 while after < body_end && !matches!(t(ts, after), "{" | ";" | "=") {
                     if kotlin && ts[after].line > ts[end].line {
@@ -1710,9 +1937,67 @@ fn parse_tokens(
                     paired(ts, after) + 1
                 } else if t(ts, after) == "=" {
                     let mut e = after + 1;
-                    while e < body_end && ts[e].line == ts[after].line {
-                        if t(ts, e) == "{" {
-                            e = paired(ts, e);
+                    let mut cur_line = ts[after].line;
+                    while e < body_end {
+                        let tok = t(ts, e);
+                        if ts[e].line > cur_line {
+                            let prev = if e > after { t(ts, e - 1) } else { "=" };
+                            let prev_continues = matches!(
+                                prev,
+                                "=" | "."
+                                    | "?."
+                                    | "::"
+                                    | ","
+                                    | "+"
+                                    | "-"
+                                    | "*"
+                                    | "/"
+                                    | "&&"
+                                    | "||"
+                                    | "?:"
+                                    | "->"
+                                    | "return"
+                                    | "throw"
+                            );
+                            let cur_continues = matches!(tok, "." | "?." | "?:" | "&&" | "||");
+                            let cur_starts_member = tok.starts_with("/**")
+                                || matches!(
+                                    tok,
+                                    "@" | "}"
+                                        | "fun"
+                                        | "val"
+                                        | "var"
+                                        | "override"
+                                        | "public"
+                                        | "private"
+                                        | "protected"
+                                        | "internal"
+                                        | "abstract"
+                                        | "open"
+                                        | "suspend"
+                                        | "class"
+                                        | "data"
+                                        | "interface"
+                                        | "object"
+                                        | "companion"
+                                        | "init"
+                                        | "constructor"
+                                );
+                            if cur_starts_member || (!prev_continues && !cur_continues) {
+                                break;
+                            }
+                            cur_line = ts[e].line;
+                        }
+                        if matches!(tok, "{" | "(" | "[") {
+                            let close = paired(ts, e);
+                            if close < body_end {
+                                cur_line = ts[close].line;
+                                e = close + 1;
+                                continue;
+                            }
+                        }
+                        if tok == ";" {
+                            break;
                         }
                         e += 1;
                     }

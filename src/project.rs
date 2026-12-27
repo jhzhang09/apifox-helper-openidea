@@ -212,7 +212,20 @@ impl ProjectContext {
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|p| *p != 0)
             .unwrap_or(8080);
-        format!("http://{host}:{port}")
+        let mut url = format!("http://{host}:{port}");
+        for prop in [
+            "${server.servlet.context-path:}",
+            "${spring.mvc.servlet.path:}",
+        ] {
+            if let Ok(raw) = self.route(prop) {
+                let seg = raw.trim().trim_matches('/');
+                if !seg.is_empty() && !seg.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    url.push('/');
+                    url.push_str(seg);
+                }
+            }
+        }
+        url
     }
     pub fn route(&self, path: &str) -> Result<String, String> {
         self.resolve(path, &mut Vec::new())
