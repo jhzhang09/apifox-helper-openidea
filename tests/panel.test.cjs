@@ -2894,6 +2894,148 @@ test("调试 JSON 校验格式化、复制 .http/TS/响应与环境预设", () =
   p.$("debug-env-name").value = "Dev";
   p.$("save-debug-env").click();
   assert.equal(p.sent.at(-1).op, "save-debug");
+  assert.equal(p.sent.at(-1).updateModuleDefault, false);
   assert.equal(p.sent.at(-1).debug_envs[0].name, "Dev");
+  p.dom.window.close();
+});
+
+test("切换调试环境重建请求头并清空旧凭据，按协议/主机/端口隔离认证头", () => {
+  const p = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {
+      base_url: "http://localhost:8080",
+      global_headers: "",
+      debug_envs: [
+        {
+          name: "EnvA",
+          base_url: "https://svc-a.example:8443",
+          global_headers: '{"Authorization":"Bearer secret-a"}',
+        },
+        {
+          name: "EnvB",
+          base_url: "https://svc-b.example:9443",
+          global_headers: "",
+        },
+      ],
+      active_debug_env: "",
+    },
+    tokenSet: true,
+  });
+  const exported = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/ping",
+        handler: "PingController.ping",
+        file: "PingController.java",
+        line: 1,
+        operation: {
+          operationId: "ping",
+          summary: "健康检查",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exported });
+
+  // 选择带有 Authorization 的环境 A
+  p.$("debug-env-select").value = "EnvA";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  assert.equal(p.$("url").value, "https://svc-a.example:8443/ping");
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer secret-a",
+  );
+
+  // 切换到不同服务、默认请求头留空的环境 B：必须清空旧 Authorization
+  p.$("debug-env-select").value = "EnvB";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  assert.equal(p.$("url").value, "https://svc-b.example:9443/ping");
+  assert.equal(p.$("global_headers").value, "");
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  p.$("send").click();
+  assert.equal(p.sent.at(-1).op, "debug");
+  assert.equal(p.sent.at(-1).url, "https://svc-b.example:9443/ping");
+  assert.deepEqual(p.sent.at(-1).headers, []);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 切回 EnvA 再切回模块默认设置（""）：同样清空 Authorization
+  p.$("debug-env-select").value = "EnvA";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer secret-a",
+  );
+  p.$("debug-env-select").value = "";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+
+  // 保存/删除环境不污染模块默认 global_headers
+  p.$("debug-env-select").value = "EnvA";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  p.$("save-debug-env").click();
+  assert.equal(p.sent.at(-1).updateModuleDefault, false);
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    debug_envs: p.sent.at(-1).debug_envs,
+    active_debug_env: "EnvA",
+  });
+  p.$("delete-debug-env").click();
+  assert.equal(p.sent.at(-1).updateModuleDefault, false);
+  assert.equal(p.sent.at(-1).headers, "");
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    debug_envs: p.sent.at(-1).debug_envs,
+    active_debug_env: "",
+  });
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+
+  // 手动修改 URL 变更端口/协议/主机时自动剥离凭据头但保留非凭据头
+  for (const nextUrl of [
+    "https://svc-a.example:9443/ping",
+    "http://svc-a.example:8443/ping",
+    "https://svc-b.example:8443/ping",
+  ]) {
+    p.$("url").value = "https://svc-a.example:8443/ping";
+    p.$("url").dispatchEvent(new p.window.Event("change"));
+    p.$("headers").value = JSON.stringify({
+      Authorization: "Bearer secret-a",
+      Cookie: "sid=1",
+      "X-API-Key": "k-1",
+      "X-Trace": "trace-1",
+    });
+    p.$("headers").dispatchEvent(new p.window.Event("input"));
+
+    p.$("url").value = nextUrl;
+    p.$("url").dispatchEvent(new p.window.Event("change"));
+    assert.deepEqual(JSON.parse(p.$("headers").value), {
+      "X-Trace": "trace-1",
+    });
+  }
+
+  // 未触发 change 直接改 URL 后点击发送：阻止发送并剥离凭据头
+  p.$("headers").value = JSON.stringify({
+    Authorization: "Bearer secret-a",
+    "X-Trace": "trace-2",
+  });
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  p.$("url").value = "https://svc-c.example:8443/ping";
+  const sentBefore = p.sent.length;
+  p.$("send").click();
+  assert.equal(p.sent.length, sentBefore);
+  assert.deepEqual(JSON.parse(p.$("headers").value), {
+    "X-Trace": "trace-2",
+  });
+  assert.match(p.$("status").textContent, /协议、主机或端口已变更/);
   p.dom.window.close();
 });

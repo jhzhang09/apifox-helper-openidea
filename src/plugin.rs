@@ -1539,6 +1539,74 @@ pub fn schema_example(doc: &Value, schema: &Value) -> Value {
     }
     inner(doc, schema, &mut BTreeSet::new(), 0)
 }
+pub fn url_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+pub fn is_credential_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower.split(['-', '_']).collect();
+    if parts.iter().any(|p| {
+        matches!(
+            *p,
+            "auth" | "token" | "secret" | "apikey" | "cookie" | "credential" | "session"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|w| w == ["api", "key"])
+}
+
+pub fn resolve_debug_defaults(
+    config: &Config,
+    module_path: &str,
+    detected_url: &str,
+) -> (String, String) {
+    let active = config.active_debug_env.trim();
+    if !active.is_empty()
+        && let Some(env) = config.debug_envs.iter().find(|e| e.name.trim() == active)
+    {
+        let base = if env.base_url.trim().is_empty() {
+            detected_url
+        } else {
+            env.base_url.trim()
+        };
+        return (base.to_string(), env.global_headers.clone());
+    }
+    let manual = config
+        .module_urls
+        .get(module_path)
+        .map(String::as_str)
+        .unwrap_or_else(|| {
+            if config.base_url == "http://localhost:8080" {
+                ""
+            } else {
+                &config.base_url
+            }
+        });
+    let base = if manual.is_empty() {
+        detected_url
+    } else {
+        manual
+    };
+    (base.to_string(), config.global_headers.clone())
+}
+
 pub fn debug_request(v: &Value) -> Result<HttpRequest, Error> {
     let url = v["url"].as_str().ok_or("缺少请求地址")?;
     let parsed = url::Url::parse(url).map_err(|_| Error::Invalid("无效的请求地址".into()))?;
@@ -1567,6 +1635,18 @@ pub fn debug_request(v: &Value) -> Result<HttpRequest, Error> {
             || v.contains("{{secret:")
     }) {
         return Err("请求头无效，或试图将 Apifox 访问令牌用于接口调试".into());
+    }
+    if let Some(headers_origin) = v
+        .get("headersOrigin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && url_origin(parsed.as_str()).as_deref() != Some(headers_origin)
+        && headers.iter().any(|(k, _)| is_credential_header(k))
+    {
+        return Err(Error::Invalid(
+            "目标地址与当前凭据请求头的协议、主机或端口不一致，已阻止发送；请重新确认请求头".into(),
+        ));
     }
     let body = v["body"]
         .as_str()
@@ -1850,26 +1930,10 @@ impl Plugin for ApifoxHelper {
                     );
                 }
                 let config = load_config(ctx)?;
-                let manual = config
-                    .module_urls
-                    .get(&ep.module_path)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| {
-                        if config.base_url == "http://localhost:8080" {
-                            ""
-                        } else {
-                            &config.base_url
-                        }
-                    });
-                let base = if manual.is_empty() {
-                    &export.detected_url
-                } else {
-                    manual
-                };
-                let Some(url) = host::input(
-                    "请求 URL（请替换路径参数）",
-                    Some(&format!("{}{}", base.trim_end_matches('/'), ep.path)),
-                )?
+                let (base, default_headers) =
+                    resolve_debug_defaults(&config, &ep.module_path, &export.detected_url);
+                let default_url = format!("{}{}", base.trim_end_matches('/'), ep.path);
+                let Some(url) = host::input("请求 URL（请替换路径参数）", Some(&default_url))?
                 else {
                     return Ok(None);
                 };
@@ -1889,12 +1953,17 @@ impl Plugin for ApifoxHelper {
                 } else {
                     None
                 };
+                let same_origin = url_origin(&default_url).is_some()
+                    && url_origin(&default_url) == url_origin(&url);
                 let mut headers = Vec::new();
-                if !config.global_headers.trim().is_empty()
+                if !default_headers.trim().is_empty()
                     && let Ok(Value::Object(map)) =
-                        serde_json::from_str::<Value>(config.global_headers.trim())
+                        serde_json::from_str::<Value>(default_headers.trim())
                 {
                     for (k, v) in map {
+                        if !same_origin && is_credential_header(&k) {
+                            continue;
+                        }
                         let s = v
                             .as_str()
                             .map(str::to_owned)
@@ -2144,32 +2213,47 @@ impl Views for ApifoxHelper {
                     }
                     "save-debug" => {
                         let mut config = load_config(ctx)?;
-                        let module = v["modulePath"].as_str().ok_or("缺少模块路径")?;
-                        let base = v["baseUrl"].as_str().ok_or("缺少前置 URL")?.trim();
-                        if !base.is_empty() {
-                            let parsed = url::Url::parse(base)
-                                .map_err(|_| Error::Invalid("无效的前置 URL".into()))?;
-                            if !matches!(parsed.scheme(), "http" | "https")
-                                || parsed.host().is_none()
-                                || !parsed.username().is_empty()
-                                || parsed.password().is_some()
-                                || parsed.query().is_some()
-                                || parsed.fragment().is_some()
-                            {
-                                return Err(
-                                    "前置 URL 仅支持无凭据、查询参数和片段的 HTTP(S) 地址".into()
-                                );
+                        let update_module_default = v
+                            .get("updateModuleDefault")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if update_module_default {
+                            let module = v["modulePath"].as_str().ok_or("缺少模块路径")?;
+                            let base = v["baseUrl"].as_str().ok_or("缺少前置 URL")?.trim();
+                            if !base.is_empty() {
+                                let parsed = url::Url::parse(base)
+                                    .map_err(|_| Error::Invalid("无效的前置 URL".into()))?;
+                                if !matches!(parsed.scheme(), "http" | "https")
+                                    || parsed.host().is_none()
+                                    || !parsed.username().is_empty()
+                                    || parsed.password().is_some()
+                                    || parsed.query().is_some()
+                                    || parsed.fragment().is_some()
+                                {
+                                    return Err(
+                                        "前置 URL 仅支持无凭据、查询参数和片段的 HTTP(S) 地址"
+                                            .into(),
+                                    );
+                                }
                             }
+                            config.module_urls.insert(module.into(), base.into());
+                            config.global_headers =
+                                v["headers"].as_str().ok_or("缺少默认请求头")?.to_owned();
                         }
-                        config.module_urls.insert(module.into(), base.into());
-                        config.global_headers =
-                            v["headers"].as_str().ok_or("缺少默认请求头")?.to_owned();
                         if let Some(raw_envs) = v.get("debug_envs") {
                             config.debug_envs = serde_json::from_value(raw_envs.clone())
                                 .map_err(|_| Error::Invalid("调试环境格式无效".into()))?;
                         }
                         if let Some(active) = v.get("active_debug_env").and_then(Value::as_str) {
                             config.active_debug_env = active.trim().to_string();
+                        }
+                        if !config.active_debug_env.is_empty()
+                            && !config
+                                .debug_envs
+                                .iter()
+                                .any(|e| e.name.trim() == config.active_debug_env)
+                        {
+                            config.active_debug_env.clear();
                         }
                         config.validate_headers()?;
                         host::storage::set(

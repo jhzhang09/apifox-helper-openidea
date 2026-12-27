@@ -919,3 +919,102 @@ fn apifox_branches_folders_and_export_http_md_ts_formats() {
     };
     assert!(bad_env.validate_headers().is_err());
 }
+
+#[test]
+fn debug_env_and_origin_credential_isolation() {
+    use apifox_helper_openidea::apifox::DebugEnv;
+    use apifox_helper_openidea::plugin::{
+        debug_request, is_credential_header, resolve_debug_defaults, url_origin,
+    };
+
+    assert_eq!(
+        url_origin("https://SVC-A.example/ping").as_deref(),
+        Some("https://svc-a.example:443")
+    );
+    assert_eq!(
+        url_origin("http://svc-a.example/ping").as_deref(),
+        Some("http://svc-a.example:80")
+    );
+    assert_ne!(
+        url_origin("https://svc-a.example:8443/ping"),
+        url_origin("https://svc-a.example:9443/ping")
+    );
+
+    for name in [
+        "Authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "X-API-Key",
+        "X-Auth-Token",
+    ] {
+        assert!(
+            is_credential_header(name),
+            "expected credential header: {name}"
+        );
+    }
+    for name in ["Content-Type", "X-Trace-Id", "X-Author", "Accept"] {
+        assert!(
+            !is_credential_header(name),
+            "unexpected credential header: {name}"
+        );
+    }
+
+    // Cross-origin credential headers rejected (scheme / host / port)
+    for bad_url in [
+        "http://svc-a.example:8443/ping",
+        "https://svc-b.example:8443/ping",
+        "https://svc-a.example:9443/ping",
+    ] {
+        let res = debug_request(&serde_json::json!({
+            "method": "GET",
+            "url": bad_url,
+            "headers": [["Authorization", "Bearer secret-a"]],
+            "headersOrigin": "https://svc-a.example:8443",
+        }));
+        assert!(res.is_err(), "expected cross-origin block for {bad_url}");
+    }
+
+    // Same-origin credentials allowed
+    assert!(
+        debug_request(&serde_json::json!({
+            "method": "GET",
+            "url": "https://svc-a.example:443/ping",
+            "headers": [["Authorization", "Bearer secret-a"]],
+            "headersOrigin": "https://svc-a.example:443",
+        }))
+        .is_ok()
+    );
+
+    // Cross-origin non-credential header allowed
+    assert!(
+        debug_request(&serde_json::json!({
+            "method": "GET",
+            "url": "https://svc-b.example:9443/ping",
+            "headers": [["X-Trace-Id", "trace-1"]],
+            "headersOrigin": "https://svc-a.example:8443",
+        }))
+        .is_ok()
+    );
+
+    // Active debug env with empty headers does NOT fall back to config.global_headers
+    let cfg = Config {
+        global_headers: r#"{"Authorization":"Bearer default"}"#.into(),
+        debug_envs: vec![
+            DebugEnv {
+                name: "EnvA".into(),
+                base_url: "https://svc-a.example:8443".into(),
+                global_headers: r#"{"Authorization":"Bearer a"}"#.into(),
+            },
+            DebugEnv {
+                name: "EnvB".into(),
+                base_url: "https://svc-b.example:9443".into(),
+                global_headers: String::new(),
+            },
+        ],
+        active_debug_env: "EnvB".into(),
+        ..Default::default()
+    };
+    let (base, headers) = resolve_debug_defaults(&cfg, "", "http://localhost:8080");
+    assert_eq!(base, "https://svc-b.example:9443");
+    assert_eq!(headers, "");
+}

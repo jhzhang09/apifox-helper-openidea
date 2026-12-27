@@ -1716,6 +1716,9 @@
         pendingAction = null,
         pendingConfirm = null,
         pendingDebugOperationId = null,
+        pendingDebugEnvName = "",
+        pendingDebugOrigin = "",
+        lastHeadersOrigin = "",
         lastConfirmedAction = null,
         configDirty = false,
         result = null,
@@ -1863,6 +1866,8 @@
           id: v.confirmId,
           action: v.action || "upload",
           operationId: v.action === "debug" ? pendingDebugOperationId : null,
+          envName: v.action === "debug" ? pendingDebugEnvName : "",
+          origin: v.action === "debug" ? pendingDebugOrigin : "",
         };
         $("confirm-title").textContent = v.title || "请确认操作";
         $("confirm-body").textContent = v.body || "";
@@ -1938,6 +1943,7 @@
           if (!cached) pendingFocus = null;
         } else {
           updateDetailHeader(null);
+          lastHeadersOrigin = "";
           $("json").textContent = "";
           $("spec-schemas").replaceChildren();
           $("debug-params").replaceChildren();
@@ -2164,6 +2170,7 @@
             activeKey,
             activeEndpointIndex,
             debugDrafts: new Map(debugDrafts),
+            lastHeadersOrigin,
             config,
             configDirty,
             moduleDrafts: new Map(
@@ -2187,6 +2194,9 @@
         pendingId = null;
         pendingAction = null;
         pendingDebugOperationId = null;
+        pendingDebugEnvName = "";
+        pendingDebugOrigin = "";
+        lastHeadersOrigin = "";
         lastConfirmedAction = null;
         clearConfirm();
         lock(false);
@@ -2301,6 +2311,8 @@
           for (const id of ["method", "url", "headers", "body"])
             $(id).value = saved.fields[id];
           $("response").textContent = saved.response;
+          lastHeadersOrigin =
+            saved.lastHeadersOrigin || urlOrigin($("url").value);
           renderDebugParams(result.endpoints[idx]);
           if (saved.activeKey) activateNode(saved.activeKey);
         } else {
@@ -3068,8 +3080,85 @@
           ] ?? null
         );
       }
+      function urlOrigin(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        try {
+          const u = new URL(s);
+          if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+          const port = u.port || (u.protocol === "https:" ? "443" : "80");
+          return `${u.protocol}//${u.hostname.toLowerCase()}:${port}`;
+        } catch {
+          return "";
+        }
+      }
+      function isCredentialHeader(name) {
+        return /^(?:authorization|proxy-authorization|cookie)$|(?:^|[-_])(?:auth|token|secret|apikey|api[-_]?key|cookie|credential|session)(?:[-_]|$)/i.test(
+          String(name || "").trim(),
+        );
+      }
+      function stripCredentialHeadersFromJson(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return { changed: false, text: raw };
+        let parsed;
+        try {
+          parsed = JSON.parse(s);
+        } catch {
+          return { changed: false, text: raw };
+        }
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+          return { changed: false, text: raw };
+        }
+        let changed = false;
+        const next = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (isCredentialHeader(k)) {
+            changed = true;
+            continue;
+          }
+          next[k] = v;
+        }
+        return {
+          changed,
+          text: changed ? JSON.stringify(next, null, 2) : raw,
+        };
+      }
+      function activeDebugEnv() {
+        const name = (config.active_debug_env || "").trim();
+        if (!name) return null;
+        const envs = Array.isArray(config.debug_envs) ? config.debug_envs : [];
+        return envs.find((x) => x.name === name) || null;
+      }
+      function debugDraftKey(opId, envName = config.active_debug_env || "") {
+        return `${envName}::${opId}`;
+      }
+      function syncHeadersOrigin(nextUrl, notify = false) {
+        const nextOrigin = urlOrigin(nextUrl);
+        if (
+          lastHeadersOrigin &&
+          nextOrigin &&
+          lastHeadersOrigin !== nextOrigin
+        ) {
+          const stripped = stripCredentialHeadersFromJson($("headers").value);
+          if (stripped.changed) {
+            $("headers").value = stripped.text;
+            validateJsonField("headers", "headers-hint");
+            if (result?.endpoints[activeEndpointIndex])
+              renderDebugParams(result.endpoints[activeEndpointIndex]);
+            if (notify) {
+              status(
+                "目标地址的协议、主机或端口已变更，已自动清空旧环境的凭据请求头",
+              );
+            }
+          }
+        }
+        if (nextOrigin) lastHeadersOrigin = nextOrigin;
+      }
       function parseGlobalHeaders() {
-        const raw = (config.global_headers || "").trim();
+        const env = activeDebugEnv();
+        const raw = (
+          env ? env.global_headers || "" : config.global_headers || ""
+        ).trim();
         if (!raw) return {};
         try {
           const parsed = JSON.parse(raw);
@@ -3348,15 +3437,16 @@
               curBody !== defaults.body ||
               curResponse !== "尚未发送请求";
             if (modified) {
-              debugDrafts.set(prevId, {
+              debugDrafts.set(debugDraftKey(prevId), {
                 method: curMethod,
                 url: curUrl,
                 headers: curHeaders,
                 body: curBody,
                 response: curResponse,
+                origin: urlOrigin(curUrl),
               });
             } else {
-              debugDrafts.delete(prevId);
+              debugDrafts.delete(debugDraftKey(prevId));
             }
           }
         }
@@ -3434,21 +3524,30 @@
             model.append(n);
           }
         }
-        const draft = !resetDraft ? debugDrafts.get(nextId) : null;
-        if (draft) {
+        const nextDefaults = buildEndpointDefaults(e);
+        const nextOrigin = urlOrigin(nextDefaults.url);
+        const draft = !resetDraft
+          ? debugDrafts.get(debugDraftKey(nextId))
+          : null;
+        if (
+          draft &&
+          (!draft.origin || !nextOrigin || draft.origin === nextOrigin)
+        ) {
           $("method").value = draft.method;
           $("url").value = draft.url;
           $("headers").value = draft.headers;
           $("body").value = draft.body;
           $("response").textContent = draft.response;
         } else {
-          const defaults = buildEndpointDefaults(e);
-          $("method").value = defaults.method;
-          $("url").value = defaults.url;
-          $("headers").value = defaults.headers;
-          $("body").value = defaults.body;
+          $("method").value = nextDefaults.method;
+          $("url").value = nextDefaults.url;
+          $("headers").value = nextDefaults.headers;
+          $("body").value = nextDefaults.body;
           $("response").textContent = "尚未发送请求";
         }
+        lastHeadersOrigin = urlOrigin($("url").value);
+        validateJsonField("headers", "headers-hint");
+        validateJsonField("body", "body-hint");
         renderDebugParams(e);
       }
       $("settings-toggle").onclick = () => {
@@ -3602,6 +3701,8 @@
           : config.base_url || "";
       }
       function debugBase(e) {
+        const env = activeDebugEnv();
+        if (env) return (env.base_url || "").trim() || projectDebugBase();
         return manualBase(e) || projectDebugBase();
       }
       function projectDebugBase() {
@@ -3791,10 +3892,20 @@
         $("debug-module").textContent =
           `当前模块：${e.module_path || "根项目"} · 项目自动地址：${projectDebugBase()}`;
         renderDebugEnvs();
-        $("url-mode").value = manualBase(e) ? "manual" : "auto";
-        $("base_url").readOnly = !manualBase(e);
-        $("base_url").value = debugBase(e);
-        $("global_headers").value = config.global_headers || "";
+        const env = activeDebugEnv();
+        if (env) {
+          $("debug-env-name").value = env.name;
+          $("url-mode").value = env.base_url ? "manual" : "auto";
+          $("base_url").readOnly = !env.base_url;
+          $("base_url").value = env.base_url || projectDebugBase();
+          $("global_headers").value = env.global_headers || "";
+        } else {
+          $("debug-env-name").value = "";
+          $("url-mode").value = manualBase(e) ? "manual" : "auto";
+          $("base_url").readOnly = !manualBase(e);
+          $("base_url").value = debugBase(e);
+          $("global_headers").value = config.global_headers || "";
+        }
       }
       $("url-mode").onchange = () => {
         const e = result?.endpoints[activeEndpointIndex];
@@ -3810,11 +3921,34 @@
         const manual = $("url-mode").value === "manual";
         const base = $("base_url").value.trim();
         if (manual && !base) return status("请填写前置 URL", true);
+        const headers = $("global_headers").value.trim();
+        const env = activeDebugEnv();
+        if (env) {
+          const nextEnvs = (config.debug_envs || []).map((x) =>
+            x.name === env.name
+              ? {
+                  name: env.name,
+                  base_url: manual ? base : "",
+                  global_headers: headers,
+                }
+              : x,
+          );
+          send({
+            op: "save-debug",
+            modulePath: e.module_path || "",
+            baseUrl: manual ? base : "",
+            headers,
+            updateModuleDefault: false,
+            debug_envs: nextEnvs,
+            active_debug_env: env.name,
+          });
+          return;
+        }
         send({
           op: "save-debug",
           modulePath: e.module_path || "",
           baseUrl: manual ? base : "",
-          headers: $("global_headers").value.trim(),
+          headers,
         });
       };
       $("save-config").onclick = () => {
@@ -4416,7 +4550,9 @@
         )
           return;
         debugDrafts.delete(
-          result.endpoints[activeEndpointIndex].operation.operationId,
+          debugDraftKey(
+            result.endpoints[activeEndpointIndex].operation.operationId,
+          ),
         );
         show(activeEndpointIndex, true);
       };
@@ -4453,9 +4589,30 @@
             targetInput.focus();
             return;
           }
+          const targetOrigin = urlOrigin($("url").value);
+          if (
+            lastHeadersOrigin &&
+            targetOrigin &&
+            lastHeadersOrigin !== targetOrigin &&
+            Object.keys(headers).some(isCredentialHeader)
+          ) {
+            const stripped = stripCredentialHeadersFromJson($("headers").value);
+            $("headers").value = stripped.text;
+            lastHeadersOrigin = targetOrigin;
+            validateJsonField("headers", "headers-hint");
+            if (result?.endpoints[activeEndpointIndex])
+              renderDebugParams(result.endpoints[activeEndpointIndex]);
+            status(
+              "目标地址的协议、主机或端口已变更，已自动清空旧凭据请求头，请确认请求头后重新发送",
+              true,
+            );
+            return;
+          }
           pendingDebugOperationId =
             result?.endpoints[activeEndpointIndex]?.operation?.operationId ??
             null;
+          pendingDebugEnvName = config.active_debug_env || "";
+          pendingDebugOrigin = targetOrigin;
           debugRequestSnapshot = {
             method: $("method").value,
             url: $("url").value,
@@ -4468,6 +4625,7 @@
             method: $("method").value,
             headers: Object.entries(headers).map(([k, v]) => [k, String(v)]),
             body: $("body").value,
+            headersOrigin: lastHeadersOrigin || targetOrigin,
           });
         } catch (e) {
           status(e.message, true);
@@ -4619,16 +4777,27 @@
           if (v.message) status(v.message);
         } else if (v.op === "debug-saved") {
           const e = result?.endpoints[activeEndpointIndex];
+          const prevEnv = config.active_debug_env || "";
           const before = e && buildEndpointDefaults(e);
           config.module_urls = v.module_urls;
           config.global_headers = v.global_headers;
           if (Array.isArray(v.debug_envs)) config.debug_envs = v.debug_envs;
           if (typeof v.active_debug_env === "string")
             config.active_debug_env = v.active_debug_env;
+          const envChanged = prevEnv !== (config.active_debug_env || "");
           if (e) {
             const after = buildEndpointDefaults(e);
-            for (const key of ["url", "headers"])
-              if ($(key).value === before[key]) $(key).value = after[key];
+            const originChanged =
+              urlOrigin(before.url) !== urlOrigin(after.url);
+            if (envChanged || originChanged) {
+              $("url").value = after.url;
+              $("headers").value = after.headers;
+            } else {
+              for (const key of ["url", "headers"])
+                if ($(key).value === before[key]) $(key).value = after[key];
+            }
+            lastHeadersOrigin = urlOrigin($("url").value);
+            validateJsonField("headers", "headers-hint");
             renderDebugSettings(e);
             renderDebugParams(e);
           } else {
@@ -4714,7 +4883,11 @@
         } else if (v.op === "response") {
           const formatted = formatDebugResponse(v.response);
           const targetOpId = pendingDebugOperationId;
+          const targetEnvName = pendingDebugEnvName;
+          const targetOrigin = pendingDebugOrigin;
           pendingDebugOperationId = null;
+          pendingDebugEnvName = "";
+          pendingDebugOrigin = "";
           if (debugRequestSnapshot) {
             debugHistory.unshift({
               ...debugRequestSnapshot,
@@ -4728,10 +4901,15 @@
           const activeOpId =
             result?.endpoints[activeEndpointIndex]?.operation?.operationId ??
             null;
-          if (!targetOpId || targetOpId === activeOpId) {
+          const activeEnvName = config.active_debug_env || "";
+          if (
+            (!targetOpId || targetOpId === activeOpId) &&
+            targetEnvName === activeEnvName
+          ) {
             $("response").textContent = formatted;
-          } else {
-            const existing = debugDrafts.get(targetOpId);
+          } else if (targetOpId) {
+            const dKey = debugDraftKey(targetOpId, targetEnvName);
+            const existing = debugDrafts.get(dKey);
             if (existing) {
               existing.response = formatted;
             } else {
@@ -4741,12 +4919,13 @@
               const defaults = targetEndpoint
                 ? buildEndpointDefaults(targetEndpoint)
                 : { method: "GET", url: "", headers: "{}", body: "" };
-              debugDrafts.set(targetOpId, {
+              debugDrafts.set(dKey, {
                 method: defaults.method,
                 url: defaults.url,
                 headers: defaults.headers,
                 body: defaults.body,
                 response: formatted,
+                origin: targetOrigin || urlOrigin(defaults.url),
               });
             }
           }
@@ -4759,6 +4938,8 @@
         } else if (v.op === "error") {
           if (action === "debug" || lastConfirmedAction === "debug") {
             pendingDebugOperationId = null;
+            pendingDebugEnvName = "";
+            pendingDebugOrigin = "";
           }
           const effectiveAction =
             action === "confirm-action" ? lastConfirmedAction : action;
@@ -4956,27 +5137,85 @@
       }
       // 调试区环境预设、JSON 校验/格式化、复制响应与历史
       $("debug-env-select").onchange = () => {
+        const e = result?.endpoints[activeEndpointIndex];
+        const prevEnvName = config.active_debug_env || "";
+        if (e) {
+          const prevDefaults = buildEndpointDefaults(e);
+          const curMethod = $("method").value;
+          const curUrl = $("url").value;
+          const curHeaders = $("headers").value;
+          const curBody = $("body").value;
+          const curResponse = $("response").textContent;
+          const modified =
+            curMethod !== prevDefaults.method ||
+            curUrl !== prevDefaults.url ||
+            curHeaders !== prevDefaults.headers ||
+            curBody !== prevDefaults.body ||
+            curResponse !== "尚未发送请求";
+          const prevKey = debugDraftKey(e.operation.operationId, prevEnvName);
+          if (modified) {
+            debugDrafts.set(prevKey, {
+              method: curMethod,
+              url: curUrl,
+              headers: curHeaders,
+              body: curBody,
+              response: curResponse,
+              origin: urlOrigin(curUrl),
+            });
+          } else {
+            debugDrafts.delete(prevKey);
+          }
+        }
         const name = $("debug-env-select").value;
         config.active_debug_env = name;
-        const env = (config.debug_envs || []).find((x) => x.name === name);
-        $("delete-debug-env").classList.toggle("hidden", !env);
-        if (env) {
-          $("debug-env-name").value = env.name;
-          $("url-mode").value = env.base_url ? "manual" : "auto";
-          $("base_url").readOnly = !env.base_url;
-          $("base_url").value = env.base_url || projectDebugBase();
-          $("global_headers").value = env.global_headers || "";
-          const e = result?.endpoints[activeEndpointIndex];
-          if (e) {
-            const qIdx = $("url").value.indexOf("?");
-            const query = qIdx >= 0 ? $("url").value.slice(qIdx) : "";
-            const base = (env.base_url || projectDebugBase()).replace(
-              /\/$/,
-              "",
-            );
-            $("url").value = base + e.path + query;
-            if (env.global_headers) $("headers").value = env.global_headers;
-            renderDebugParams(e);
+        if (e) {
+          renderDebugSettings(e);
+          const nextDefaults = buildEndpointDefaults(e);
+          const nextOrigin = urlOrigin(nextDefaults.url);
+          const draft = debugDrafts.get(
+            debugDraftKey(e.operation.operationId, name),
+          );
+          if (
+            draft &&
+            (!draft.origin || !nextOrigin || draft.origin === nextOrigin)
+          ) {
+            $("method").value = draft.method;
+            $("url").value = draft.url;
+            $("headers").value = draft.headers;
+            $("body").value = draft.body;
+            $("response").textContent = draft.response;
+          } else {
+            $("method").value = nextDefaults.method;
+            $("url").value = nextDefaults.url;
+            $("headers").value = nextDefaults.headers;
+            $("body").value = nextDefaults.body;
+            $("response").textContent = "尚未发送请求";
+          }
+          lastHeadersOrigin = urlOrigin($("url").value);
+          validateJsonField("headers", "headers-hint");
+          validateJsonField("body", "body-hint");
+          renderDebugParams(e);
+        } else {
+          renderDebugEnvs();
+          const env = activeDebugEnv();
+          if (env) {
+            $("debug-env-name").value = env.name;
+            $("url-mode").value = env.base_url ? "manual" : "auto";
+            $("base_url").readOnly = !env.base_url;
+            $("base_url").value = env.base_url || projectDebugBase();
+            $("global_headers").value = env.global_headers || "";
+          } else {
+            $("debug-env-name").value = "";
+            $("url-mode").value =
+              config.base_url && config.base_url !== "http://localhost:8080"
+                ? "manual"
+                : "auto";
+            $("base_url").readOnly = $("url-mode").value === "auto";
+            $("base_url").value =
+              $("url-mode").value === "manual"
+                ? config.base_url
+                : projectDebugBase();
+            $("global_headers").value = config.global_headers || "";
           }
         }
       };
@@ -4996,6 +5235,7 @@
           modulePath: e?.module_path || "",
           baseUrl: base,
           headers,
+          updateModuleDefault: false,
           debug_envs: nextEnvs,
           active_debug_env: name,
         });
@@ -5010,16 +5250,21 @@
         send({
           op: "save-debug",
           modulePath: e?.module_path || "",
-          baseUrl:
-            $("url-mode").value === "manual" ? $("base_url").value.trim() : "",
-          headers: $("global_headers").value.trim(),
+          baseUrl: "",
+          headers: "",
+          updateModuleDefault: false,
           debug_envs: nextEnvs,
           active_debug_env: "",
         });
       };
-      $("headers").addEventListener("input", () =>
-        validateJsonField("headers", "headers-hint"),
+      $("url").addEventListener("change", () =>
+        syncHeadersOrigin($("url").value, true),
       );
+      $("headers").addEventListener("input", () => {
+        validateJsonField("headers", "headers-hint");
+        const curOrigin = urlOrigin($("url").value);
+        if (curOrigin) lastHeadersOrigin = curOrigin;
+      });
       $("body").addEventListener("input", () =>
         validateJsonField("body", "body-hint"),
       );
@@ -5057,14 +5302,23 @@
         $("headers").value = item.headers;
         $("body").value = item.body;
         $("response").textContent = item.response;
+        lastHeadersOrigin = urlOrigin(item.url);
+        validateJsonField("headers", "headers-hint");
+        validateJsonField("body", "body-hint");
+        if (result?.endpoints[activeEndpointIndex])
+          renderDebugParams(result.endpoints[activeEndpointIndex]);
         $("debug-history").value = "";
         status("已恢复历史调试请求");
       };
       $("confirm-ok").onclick = () => {
         if (!pendingConfirm || busy) return;
-        const { id, action, operationId } = pendingConfirm;
+        const { id, action, operationId, envName, origin } = pendingConfirm;
         lastConfirmedAction = action;
-        if (action === "debug") pendingDebugOperationId = operationId ?? null;
+        if (action === "debug") {
+          pendingDebugOperationId = operationId ?? null;
+          pendingDebugEnvName = envName || "";
+          pendingDebugOrigin = origin || "";
+        }
         clearConfirm();
         status(
           action === "upload"
@@ -5080,6 +5334,8 @@
         const { id } = pendingConfirm;
         lastConfirmedAction = null;
         pendingDebugOperationId = null;
+        pendingDebugEnvName = "";
+        pendingDebugOrigin = "";
         clearConfirm();
         send({ op: "confirm-action", confirmId: id, accepted: false });
       };

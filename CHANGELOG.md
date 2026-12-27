@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.28 — 2026-12-27
+
+### 安全与缺陷修复
+
+- **隔离调试环境与跨源认证请求头**（响应社区注册表 PR #1142 审核）：
+  - 切换调试环境（包括默认请求头留空的环境以及切回「模块默认设置」）时，按目标环境严格重建请求头与 URL，清空旧环境的 `Authorization` 等请求头，不再残留前一个环境的凭据。
+  - 按「环境 + 接口」隔离 `debugDrafts` 与在途响应回写，并记录请求头所属源（`protocol + host + port`），防止切环境或切接口时串用响应或凭据。
+  - 命名环境的保存、编辑、删除携带 `updateModuleDefault: false`，避免命名环境凭据污染模块默认 `global_headers` / `module_urls`。
+  - 前端修改目标 URL 的协议、主机或端口（含未触发 `change` 直接点击发送）时自动剥离凭据类请求头（`Authorization`、`Proxy-Authorization`、`Cookie`、`API-Key`、`Token` 等）并保留非凭据头；后端 `debug_request` 与命令面板调试命令同步按 `(scheme, host, port)` 源做防御性校验与剥离。
+
 ## 0.1.27 — 2026-12-27
 
 ### 新增功能
