@@ -1,6 +1,6 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.30"
+version = "0.1.31"
 description = """
 从 Java / Kotlin 源码静态生成 OpenAPI 3.0.3 文档，在 OpenIDEA 常驻侧栏中预览嵌套请求/响应模型、调试 HTTP 接口，并一键同步到 Apifox（支持公网与私有化部署）。
 
@@ -24,15 +24,15 @@ authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
 change-notes = """
-### 0.1.30 (2026-12-27)
+### 0.1.31 (2026-12-27)
 
 #### 安全与缺陷修复
-- **统一持久化凭据授权源模型并消除 cURL 回退缺陷**（响应社区 PR #1142 审核）：
-  - 在 `Config` 与 `DebugEnv` 中持久化 `global_headers_origin` / `headers_origin`（保存时记录凭据获准使用的实际 `(scheme, host, port)` 源）；自动识别模式下分支切换端口（如 `8080` → `9090`）或旧配置缺少授权源时，侧栏默认请求头与命令面板 `debug` 命令都会先移除凭据头并提示重新确认保存，杜绝跨源带出旧凭据。
-  - 新增统一 `parseCurrentHeadersInput()` 严格解析当前请求头框：空白视为空对象 `{}`；复制 cURL 遇到无效 JSON 或非对象时直接停止复制并报错，绝不静默回退到环境默认认证头。
-  - 保留 `0.1.28` / `0.1.29` 全部调试环境与跨源隔离防护。
+- **非敏感头白名单与零隐式源推断**（响应社区 PR #1142 第 4 轮审核）：
+  - 移除读取时从 `module_urls` / `env.base_url` 推断授权源的回退逻辑，避免从 `0.1.26` 升级的多模块旧配置将模块 A 的共享凭据误发给模块 B；缺少显式 `global_headers_origin` / `headers_origin` 时先移除敏感/自定义请求头，待用户确认目标源后重新保存绑定。
+  - 将跨源头判断由黑名单改为严格非敏感头白名单（`Accept`、`Content-Type`、`Cache-Control`、`X-Request-Id`、`X-Trace-Id` 等），所有自定义请求头（如 `X-Access-Key`）默认绑定到已授权源。
+  - 保留 `0.1.28`–`0.1.30` 全部调试环境与跨源隔离防护。
 
-#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.29）
+#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.30）
 - **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹，自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关，支持跨 Controller 勾选批量上传、仅上传变更或导出 YAML / `.http`。
 - **在线分支与目录选择 + 上传前明细预览**：在高级同步选项中新增「获取目录与分支」，同步确认弹窗补充即将同步的接口清单预览。
 - **多格式导出与快捷复制**：新增 `.http` 请求文件、Markdown 文档与 TypeScript 类型定义（`.d.ts`）的导出与单接口快捷复制。

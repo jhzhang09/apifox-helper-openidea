@@ -3097,10 +3097,32 @@
           return "";
         }
       }
+      const CROSS_ORIGIN_SAFE_HEADERS = new Set([
+        "accept",
+        "accept-charset",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-encoding",
+        "content-language",
+        "content-type",
+        "if-match",
+        "if-modified-since",
+        "if-none-match",
+        "if-unmodified-since",
+        "pragma",
+        "traceparent",
+        "tracestate",
+        "x-correlation-id",
+        "x-request-id",
+        "x-trace",
+        "x-trace-id",
+      ]);
       function isCredentialHeader(name) {
-        return /^(?:authorization|proxy-authorization|cookie)$|(?:^|[-_])(?:auth|token|secret|apikey|api[-_]?key|cookie|credential|session)(?:[-_]|$)/i.test(
-          String(name || "").trim(),
-        );
+        const lower = String(name || "")
+          .trim()
+          .toLowerCase();
+        return Boolean(lower) && !CROSS_ORIGIN_SAFE_HEADERS.has(lower);
       }
       function stripCredentialHeadersFromJson(raw) {
         const s = String(raw || "").trim();
@@ -3183,15 +3205,12 @@
           return { ok: false, error: `请求头 JSON 无效：${e.message}` };
         }
       }
-      function approvedGlobalHeadersOrigin(e) {
+      function approvedGlobalHeadersOrigin() {
         const env = activeDebugEnv();
         if (env) {
-          return urlOrigin(env.headers_origin) || urlOrigin(env.base_url);
+          return urlOrigin(env.headers_origin);
         }
-        return (
-          urlOrigin(config.global_headers_origin) ||
-          (e ? urlOrigin(manualBase(e)) : "")
-        );
+        return urlOrigin(config.global_headers_origin);
       }
       function saveDebugDraft(e, envName = config.active_debug_env || "") {
         if (!e) return;
@@ -3267,7 +3286,7 @@
             obj = { ...parsed };
         } catch {}
         if (!obj) return {};
-        const approved = approvedGlobalHeadersOrigin(e);
+        const approved = approvedGlobalHeadersOrigin();
         if (!approved || !targetOrigin || approved !== targetOrigin) {
           for (const k of Object.keys(obj)) {
             if (isCredentialHeader(k)) delete obj[k];
@@ -3990,7 +4009,7 @@
         const rawHeaders = env
           ? env.global_headers || ""
           : config.global_headers || "";
-        const approvedOrigin = approvedGlobalHeadersOrigin(e);
+        const approvedOrigin = approvedGlobalHeadersOrigin();
         const currentOrigin = urlOrigin(debugBase(e));
         const hasCreds = extractCredentialMap(rawHeaders).size > 0;
         let warning = "";

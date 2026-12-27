@@ -1553,24 +1553,36 @@ pub fn url_origin(raw: &str) -> Option<String> {
     Some(format!("{scheme}://{host}:{port}"))
 }
 
-pub fn is_credential_header(name: &str) -> bool {
+const CROSS_ORIGIN_SAFE_HEADERS: &[&str] = &[
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-unmodified-since",
+    "pragma",
+    "traceparent",
+    "tracestate",
+    "x-correlation-id",
+    "x-request-id",
+    "x-trace",
+    "x-trace-id",
+];
+
+pub fn is_non_sensitive_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "authorization" | "proxy-authorization" | "cookie"
-    ) {
-        return true;
-    }
-    let parts: Vec<&str> = lower.split(['-', '_']).collect();
-    if parts.iter().any(|p| {
-        matches!(
-            *p,
-            "auth" | "token" | "secret" | "apikey" | "cookie" | "credential" | "session"
-        )
-    }) {
-        return true;
-    }
-    parts.windows(2).any(|w| w == ["api", "key"])
+    CROSS_ORIGIN_SAFE_HEADERS.contains(&lower.as_str())
+}
+
+pub fn is_credential_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && !is_non_sensitive_header(trimmed)
 }
 
 fn strip_credential_headers_json(raw: &str) -> String {
@@ -1605,8 +1617,6 @@ pub fn resolve_debug_defaults_with_origin(
         };
         let approved_origin = if !env.headers_origin.trim().is_empty() {
             url_origin(&env.headers_origin)
-        } else if !env.base_url.trim().is_empty() {
-            url_origin(&env.base_url)
         } else {
             None
         };
@@ -1634,8 +1644,6 @@ pub fn resolve_debug_defaults_with_origin(
     };
     let approved_origin = if !config.global_headers_origin.trim().is_empty() {
         url_origin(&config.global_headers_origin)
-    } else if !manual.is_empty() {
-        url_origin(manual)
     } else {
         None
     };
@@ -2346,9 +2354,6 @@ impl Views for ApifoxHelper {
                                                 env.name.trim()
                                             ))
                                         })?;
-                                } else if !env.base_url.trim().is_empty() {
-                                    env.headers_origin =
-                                        url_origin(&env.base_url).unwrap_or_default();
                                 }
                             }
                         }

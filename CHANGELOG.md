@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.1.31 — 2026-12-27
+
+### 安全与缺陷修复
+
+- **非敏感头白名单与零隐式源推断**（响应社区注册表 PR #1142 第 4 轮审核）：
+  - 移除读取时从 `module_urls` / `env.base_url` 推断 `global_headers_origin` / `headers_origin` 的回退逻辑，避免从 `0.1.26` 升级的多模块旧配置将模块 A 的共享凭据误发给模块 B；保存其他环境时也不再自动回填未触碰环境的空 `headers_origin`。
+  - 将前后端跨源请求头判断由凭据黑名单改为严格非敏感头白名单（`Accept`、`Content-Type`、`Cache-Control`、`If-*`、`traceparent`、`tracestate`、`X-Correlation-Id`、`X-Request-Id`、`X-Trace`、`X-Trace-Id` 等），所有自定义请求头（如 `X-Access-Key`）默认绑定到已授权源。
+
 ## 0.1.30 — 2026-12-27
 
 ### 安全与缺陷修复

@@ -1336,6 +1336,7 @@ test("按接口隔离调试草稿与响应、合并全局默认请求头并格�
     config: {
       base_url: "http://localhost:9000",
       global_headers: '{"Authorization":"Bearer dev-token"}',
+      global_headers_origin: "http://localhost:9000",
     },
     tokenSet: true,
   });
@@ -2911,6 +2912,7 @@ test("切换调试环境重建请求头并清空旧凭据，按协议/主机/端
           name: "EnvA",
           base_url: "https://svc-a.example:8443",
           global_headers: '{"Authorization":"Bearer secret-a"}',
+          headers_origin: "https://svc-a.example:8443",
         },
         {
           name: "EnvB",
@@ -3363,4 +3365,125 @@ test("自动识别端口变化或缺少授权源时剥离凭据，复制 cURL �
     assert.equal(pCurl.$("status").classList.contains("error"), true);
   }
   pCurl.dom.window.close();
+});
+
+test("双模块旧配置缺少授权源时移除共享凭据，自定义密钥头默认按源隔离", () => {
+  const exported = {
+    detected_url: "http://localhost:8080",
+    endpoints: [
+      {
+        method: "GET",
+        path: "/b",
+        module: "mod-b",
+        module_path: "mod-b",
+        handler: "BController.b",
+        file: "mod-b/src/main/java/demo/BController.java",
+        line: 1,
+        operation: {
+          operationId: "op-b",
+          summary: "B接口",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "GET",
+        path: "/a",
+        module: "mod-a",
+        module_path: "mod-a",
+        handler: "AController.a",
+        file: "mod-a/src/main/java/demo/AController.java",
+        line: 1,
+        operation: {
+          operationId: "op-a",
+          summary: "A接口",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+
+  // 1. 0.1.26 双模块旧配置升级（无 global_headers_origin）：mod-b=9090 与 mod-a=8080 均先移除共享凭据
+  const p = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {
+      base_url: "http://localhost:8080",
+      module_urls: {
+        "mod-a": "http://localhost:8080",
+        "mod-b": "http://localhost:9090",
+      },
+      global_headers:
+        '{"Authorization":"Bearer a-only","X-Access-Key":"ak-a","X-Trace":"t1"}',
+    },
+    tokenSet: true,
+  });
+  p.reply({ op: "scan", export: exported });
+  p.$("expand-all").click();
+
+  // 当前选中 mod-b (9090)：不得从 module_urls 推断授权源
+  assert.equal(p.$("url").value, "http://localhost:9090/b");
+  assert.deepEqual(JSON.parse(p.$("headers").value), { "X-Trace": "t1" });
+  assert.match(p.$("debug-module").textContent, /缺少授权源/);
+  p.$("send").click();
+  assert.deepEqual(p.sent.at(-1).headers, [["X-Trace", "t1"]]);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 切换到 mod-a (8080)：未重新确认前同样移除共享凭据
+  p.$("list").querySelector('[data-endpoint="1"] .endpoint-title').click();
+  assert.equal(p.$("url").value, "http://localhost:8080/a");
+  assert.deepEqual(JSON.parse(p.$("headers").value), { "X-Trace": "t1" });
+
+  // 在 mod-a 上显式保存后，仅 8080 获准使用；切回 mod-b (9090) 依然移除
+  p.$("save-debug").click();
+  const saveReq = p.sent.at(-1);
+  assert.equal(saveReq.headersOrigin, "http://localhost:8080");
+  p.reply({
+    op: "debug-saved",
+    module_urls: {
+      "mod-a": "http://localhost:8080",
+      "mod-b": "http://localhost:9090",
+    },
+    global_headers: saveReq.headers,
+    global_headers_origin: "http://localhost:8080",
+  });
+  assert.equal(JSON.parse(p.$("headers").value).Authorization, "Bearer a-only");
+  assert.equal(JSON.parse(p.$("headers").value)["X-Access-Key"], "ak-a");
+
+  p.$("list").querySelector('[data-endpoint="0"] .endpoint-title').click();
+  assert.equal(p.$("url").value, "http://localhost:9090/b");
+  assert.deepEqual(JSON.parse(p.$("headers").value), { "X-Trace": "t1" });
+
+  // 2. 自定义密钥头 X-Access-Key 默认按源隔离（blur 与未触发 blur 直接发送）
+  p.$("list").querySelector('[data-endpoint="1"] .endpoint-title').click();
+  p.$("headers").value = JSON.stringify({
+    "X-Access-Key": "ak-a",
+    Accept: "application/json",
+  });
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  p.$("url").value = "http://localhost:9090/a";
+  p.$("url").dispatchEvent(new p.window.Event("blur"));
+  assert.deepEqual(JSON.parse(p.$("headers").value), {
+    Accept: "application/json",
+  });
+
+  p.$("reset-debug").click();
+  p.$("url").value = "http://localhost:9090/a";
+  const before = p.sent.length;
+  p.$("send").click();
+  assert.equal(p.sent.length, before);
+  assert.equal(
+    Object.hasOwn(JSON.parse(p.$("headers").value), "X-Access-Key"),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(JSON.parse(p.$("headers").value), "Authorization"),
+    false,
+  );
+  assert.equal(JSON.parse(p.$("headers").value)["X-Trace"], "t1");
+  p.dom.window.close();
 });

@@ -947,32 +947,46 @@ fn debug_env_and_origin_credential_isolation() {
         "Cookie",
         "X-API-Key",
         "X-Auth-Token",
+        "X-Access-Key",
+        "X-Custom-Header",
+        "X-Author",
     ] {
         assert!(
             is_credential_header(name),
-            "expected credential header: {name}"
+            "expected origin-bound header: {name}"
         );
     }
-    for name in ["Content-Type", "X-Trace-Id", "X-Author", "Accept"] {
+    for name in [
+        "Content-Type",
+        "Accept",
+        "Accept-Language",
+        "Cache-Control",
+        "X-Request-Id",
+        "X-Trace-Id",
+    ] {
         assert!(
             !is_credential_header(name),
-            "unexpected credential header: {name}"
+            "unexpected origin-bound header: {name}"
         );
     }
 
-    // Cross-origin credential headers rejected (scheme / host / port)
-    for bad_url in [
-        "http://svc-a.example:8443/ping",
-        "https://svc-b.example:8443/ping",
-        "https://svc-a.example:9443/ping",
+    // Cross-origin credential headers rejected (scheme / host / port, incl. custom key headers)
+    for (bad_url, header_name) in [
+        ("http://svc-a.example:8443/ping", "Authorization"),
+        ("https://svc-b.example:8443/ping", "Authorization"),
+        ("https://svc-a.example:9443/ping", "Authorization"),
+        ("https://svc-a.example:9443/ping", "X-Access-Key"),
     ] {
         let res = debug_request(&serde_json::json!({
             "method": "GET",
             "url": bad_url,
-            "headers": [["Authorization", "Bearer secret-a"]],
+            "headers": [[header_name, "secret-a"]],
             "headersOrigin": "https://svc-a.example:8443",
         }));
-        assert!(res.is_err(), "expected cross-origin block for {bad_url}");
+        assert!(
+            res.is_err(),
+            "expected cross-origin block for {header_name} -> {bad_url}"
+        );
     }
 
     // Same-origin credentials allowed
@@ -1112,4 +1126,97 @@ fn auto_detected_port_change_and_missing_origin_strip_credentials() {
         "http://localhost:9090/ping",
     );
     assert!(!mod_cmd_9090.iter().any(|[k, _]| k == "Authorization"));
+}
+
+#[test]
+fn multi_module_legacy_upgrade_and_custom_key_header_isolation() {
+    use apifox_helper_openidea::apifox::DebugEnv;
+    use apifox_helper_openidea::plugin::{build_command_debug_headers, resolve_debug_defaults};
+
+    // 1. Exact 0.1.26 multi-module upgrade repro: mod-b=9090, mod-a=8080, shared headers w/o origin
+    let mut module_urls = std::collections::BTreeMap::new();
+    module_urls.insert("mod-a".into(), "http://localhost:8080".into());
+    module_urls.insert("mod-b".into(), "http://localhost:9090".into());
+    let mut legacy_cfg = Config {
+        module_urls,
+        global_headers: r#"{"Authorization":"Bearer a-only","X-Access-Key":"ak-a","X-Trace":"t1"}"#
+            .into(),
+        global_headers_origin: String::new(),
+        ..Default::default()
+    };
+
+    let cmd_b = build_command_debug_headers(
+        &legacy_cfg,
+        "mod-b",
+        "http://localhost:8080",
+        "http://localhost:9090/ping",
+    );
+    assert!(!cmd_b.iter().any(|[k, _]| k == "Authorization"));
+    assert!(!cmd_b.iter().any(|[k, _]| k == "X-Access-Key"));
+    assert!(cmd_b.iter().any(|[k, v]| k == "X-Trace" && v == "t1"));
+
+    let (_, resolved_b) = resolve_debug_defaults(&legacy_cfg, "mod-b", "http://localhost:8080");
+    assert!(!resolved_b.contains("Authorization"));
+    assert!(!resolved_b.contains("X-Access-Key"));
+
+    // mod-a is also stripped until global_headers_origin is explicitly bound
+    let cmd_a_before = build_command_debug_headers(
+        &legacy_cfg,
+        "mod-a",
+        "http://localhost:8080",
+        "http://localhost:8080/ping",
+    );
+    assert!(!cmd_a_before.iter().any(|[k, _]| k == "Authorization"));
+    assert!(!cmd_a_before.iter().any(|[k, _]| k == "X-Access-Key"));
+
+    // Once explicitly bound to 8080, only mod-a on 8080 gets them; mod-b on 9090 still strips both
+    legacy_cfg.global_headers_origin = "http://localhost:8080".into();
+    let cmd_a_after = build_command_debug_headers(
+        &legacy_cfg,
+        "mod-a",
+        "http://localhost:8080",
+        "http://localhost:8080/ping",
+    );
+    assert!(
+        cmd_a_after
+            .iter()
+            .any(|[k, v]| k == "Authorization" && v == "Bearer a-only")
+    );
+    assert!(
+        cmd_a_after
+            .iter()
+            .any(|[k, v]| k == "X-Access-Key" && v == "ak-a")
+    );
+    let cmd_b_after = build_command_debug_headers(
+        &legacy_cfg,
+        "mod-b",
+        "http://localhost:8080",
+        "http://localhost:9090/ping",
+    );
+    assert!(!cmd_b_after.iter().any(|[k, _]| k == "Authorization"));
+    assert!(!cmd_b_after.iter().any(|[k, _]| k == "X-Access-Key"));
+
+    // 2. Custom key header (X-Access-Key) bound to approved origin across command debug
+    let env_cfg = Config {
+        debug_envs: vec![DebugEnv {
+            name: "Env8080".into(),
+            base_url: "http://localhost:8080".into(),
+            global_headers: r#"{"X-Access-Key":"ak-8080","Accept":"application/json"}"#.into(),
+            headers_origin: "http://localhost:8080".into(),
+        }],
+        active_debug_env: "Env8080".into(),
+        ..Default::default()
+    };
+    let cmd_cross = build_command_debug_headers(
+        &env_cfg,
+        "",
+        "http://localhost:8080",
+        "http://localhost:9090/ping",
+    );
+    assert!(!cmd_cross.iter().any(|[k, _]| k == "X-Access-Key"));
+    assert!(
+        cmd_cross
+            .iter()
+            .any(|[k, v]| k == "Accept" && v == "application/json")
+    );
 }
