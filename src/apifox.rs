@@ -68,6 +68,8 @@ pub struct DebugEnv {
     pub base_url: String,
     #[serde(default)]
     pub global_headers: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headers_origin: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +92,8 @@ pub struct Config {
     pub module_settings: std::collections::BTreeMap<String, ModuleTarget>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub global_headers: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub global_headers_origin: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub debug_envs: Vec<DebugEnv>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -112,6 +116,7 @@ impl Default for Config {
             module_urls: Default::default(),
             module_settings: Default::default(),
             global_headers: String::new(),
+            global_headers_origin: String::new(),
             debug_envs: Vec::new(),
             active_debug_env: String::new(),
         }
@@ -632,6 +637,7 @@ impl Config {
     }
     pub fn validate_headers(&self) -> Result<(), Error> {
         validate_header_json(&self.global_headers, "公共请求头")?;
+        validate_origin(&self.global_headers_origin, "公共请求头授权源")?;
         if self.debug_envs.len() > 50 {
             return Err("调试环境数量超过 50 个上限".into());
         }
@@ -658,9 +664,32 @@ impl Config {
                 }
             }
             validate_header_json(&env.global_headers, &format!("调试环境「{name}」请求头"))?;
+            validate_origin(
+                &env.headers_origin,
+                &format!("调试环境「{name}」凭据授权源"),
+            )?;
         }
         Ok(())
     }
+}
+
+fn validate_origin(raw: &str, label: &str) -> Result<(), Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| Error::Invalid(format!("{label}无效")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(format!("{label}仅支持无路径、凭据、查询参数和片段的 HTTP(S) 源").into());
+    }
+    Ok(())
 }
 
 fn validate_header_json(raw: &str, label: &str) -> Result<(), Error> {

@@ -3170,6 +3170,29 @@
         }
         return false;
       }
+      function parseCurrentHeadersInput(raw) {
+        const trimmed = String(raw ?? "").trim();
+        if (!trimmed) return { ok: true, headers: {} };
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+            return { ok: false, error: "请求头必须是 JSON 对象" };
+          }
+          return { ok: true, headers: { ...parsed } };
+        } catch (e) {
+          return { ok: false, error: `请求头 JSON 无效：${e.message}` };
+        }
+      }
+      function approvedGlobalHeadersOrigin(e) {
+        const env = activeDebugEnv();
+        if (env) {
+          return urlOrigin(env.headers_origin) || urlOrigin(env.base_url);
+        }
+        return (
+          urlOrigin(config.global_headers_origin) ||
+          (e ? urlOrigin(manualBase(e)) : "")
+        );
+      }
       function saveDebugDraft(e, envName = config.active_debug_env || "") {
         if (!e) return;
         const defaults = buildEndpointDefaults(e);
@@ -3182,7 +3205,10 @@
           curUrlOrigin &&
           lastHeadersOrigin !== curUrlOrigin
         ) {
-          curHeaders = stripCredentialHeadersFromJson(curHeaders).text;
+          const parsedHeaders = parseCurrentHeadersInput(curHeaders);
+          curHeaders = parsedHeaders.ok
+            ? stripCredentialHeadersFromJson(curHeaders).text
+            : "{}";
         }
         const curBody = $("body").value;
         const curResponse = $("response").textContent;
@@ -3228,22 +3254,31 @@
         }
         if (nextOrigin) setHeadersOrigin(nextOrigin, $("headers").value);
       }
-      function parseGlobalHeaders() {
+      function parseGlobalHeaders(e, targetOrigin) {
         const env = activeDebugEnv();
         const raw = (
           env ? env.global_headers || "" : config.global_headers || ""
         ).trim();
         if (!raw) return {};
+        let obj = null;
         try {
           const parsed = JSON.parse(raw);
           if (parsed && !Array.isArray(parsed) && typeof parsed === "object")
-            return parsed;
+            obj = { ...parsed };
         } catch {}
-        return {};
+        if (!obj) return {};
+        const approved = approvedGlobalHeadersOrigin(e);
+        if (!approved || !targetOrigin || approved !== targetOrigin) {
+          for (const k of Object.keys(obj)) {
+            if (isCredentialHeader(k)) delete obj[k];
+          }
+        }
+        return obj;
       }
       function buildEndpointDefaults(e) {
         let path = e.path;
-        const headers = { ...parseGlobalHeaders() };
+        const base = debugBase(e);
+        const headers = { ...parseGlobalHeaders(e, urlOrigin(base)) };
         for (const p of e.operation.parameters || []) {
           const value = p.schema?.default ?? p.schema?.example ?? "";
           if (p.in === "header") {
@@ -3258,7 +3293,7 @@
               "=" +
               encodeURIComponent(value);
         }
-        const url = debugBase(e).replace(/\/$/, "") + path;
+        const url = base.replace(/\/$/, "") + path;
         const content = e.operation.requestBody?.content;
         const media = content ? Object.keys(content)[0] : null;
         let body = "";
@@ -3357,12 +3392,12 @@
           ? $("url").value.slice($("url").value.indexOf("?") + 1)
           : "";
         const initialQuery = new URLSearchParams(currentQueryString);
-        let initialHeaders = {};
-        try {
-          const parsed = JSON.parse($("headers").value || "{}");
-          if (parsed && !Array.isArray(parsed) && typeof parsed === "object")
-            initialHeaders = parsed;
-        } catch {}
+        const initialHeadersParsed = parseCurrentHeadersInput(
+          $("headers").value,
+        );
+        const initialHeaders = initialHeadersParsed.ok
+          ? initialHeadersParsed.headers
+          : {};
 
         for (const p of params) {
           const row = text("div", "", "debug-param-row");
@@ -3444,16 +3479,10 @@
             );
             input.addEventListener("input", () => {
               syncHeadersOrigin($("url").value, false);
-              let headersObj = {};
-              try {
-                const parsed = JSON.parse($("headers").value || "{}");
-                if (
-                  parsed &&
-                  !Array.isArray(parsed) &&
-                  typeof parsed === "object"
-                )
-                  headersObj = parsed;
-              } catch {}
+              const parsedHeaders = parseCurrentHeadersInput(
+                $("headers").value,
+              );
+              const headersObj = parsedHeaders.ok ? parsedHeaders.headers : {};
               headersObj[headerKey(headersObj, p.name)] = input.value;
               $("headers").value = JSON.stringify(headersObj, null, 2);
               const curOrigin = urlOrigin($("url").value);
@@ -3472,13 +3501,14 @@
         const useCurrent = index === activeEndpointIndex;
         const method = useCurrent ? $("method").value : defaults.method;
         const url = useCurrent ? $("url").value : defaults.url;
-        let headersObj = defaults.headersObj;
+        let headersObj;
         if (useCurrent) {
-          try {
-            const parsed = JSON.parse($("headers").value || "{}");
-            if (parsed && !Array.isArray(parsed) && typeof parsed === "object")
-              headersObj = { ...parsed };
-          } catch {}
+          const parsedHeaders = parseCurrentHeadersInput($("headers").value);
+          if (!parsedHeaders.ok) {
+            status(parsedHeaders.error, true);
+            return;
+          }
+          headersObj = parsedHeaders.headers;
           const curUrlOrigin = urlOrigin(url);
           if (
             lastHeadersOrigin &&
@@ -3489,6 +3519,8 @@
               if (isCredentialHeader(k)) delete headersObj[k];
             }
           }
+        } else {
+          headersObj = defaults.headersObj;
         }
         const body = useCurrent ? $("body").value : defaults.body;
         const sq = (s) => "'" + String(s).replaceAll("'", "'\\''") + "'";
@@ -3953,10 +3985,22 @@
         return lines.join("\n");
       }
       function renderDebugSettings(e) {
-        $("debug-module").textContent =
-          `当前模块：${e.module_path || "根项目"} · 项目自动地址：${projectDebugBase()}`;
         renderDebugEnvs();
         const env = activeDebugEnv();
+        const rawHeaders = env
+          ? env.global_headers || ""
+          : config.global_headers || "";
+        const approvedOrigin = approvedGlobalHeadersOrigin(e);
+        const currentOrigin = urlOrigin(debugBase(e));
+        const hasCreds = extractCredentialMap(rawHeaders).size > 0;
+        let warning = "";
+        if (hasCreds && (!approvedOrigin || approvedOrigin !== currentOrigin)) {
+          warning = approvedOrigin
+            ? ` · 凭据仅授权于 ${approvedOrigin}，当前地址已变更，已自动移除凭据（确认后请重新保存）`
+            : " · 默认凭据缺少授权源，已自动移除（确认当前地址后请重新保存）";
+        }
+        $("debug-module").textContent =
+          `当前模块：${e.module_path || "根项目"} · 项目自动地址：${projectDebugBase()}${warning}`;
         if (env) {
           $("debug-env-name").value = env.name;
           $("url-mode").value = env.base_url ? "manual" : "auto";
@@ -3986,6 +4030,8 @@
         const base = $("base_url").value.trim();
         if (manual && !base) return status("请填写前置 URL", true);
         const headers = $("global_headers").value.trim();
+        const effectiveBase = manual ? base : projectDebugBase();
+        const approvedOrigin = headers ? urlOrigin(effectiveBase) : "";
         const env = activeDebugEnv();
         if (env) {
           const nextEnvs = (config.debug_envs || []).map((x) =>
@@ -3994,6 +4040,7 @@
                   name: env.name,
                   base_url: manual ? base : "",
                   global_headers: headers,
+                  headers_origin: approvedOrigin,
                 }
               : x,
           );
@@ -4002,6 +4049,7 @@
             modulePath: e.module_path || "",
             baseUrl: manual ? base : "",
             headers,
+            headersOrigin: approvedOrigin,
             updateModuleDefault: false,
             debug_envs: nextEnvs,
             active_debug_env: env.name,
@@ -4013,6 +4061,7 @@
           modulePath: e.module_path || "",
           baseUrl: manual ? base : "",
           headers,
+          headersOrigin: approvedOrigin,
         });
       };
       $("save-config").onclick = () => {
@@ -4629,9 +4678,9 @@
         };
       $("send").onclick = () => {
         try {
-          const headers = JSON.parse($("headers").value || "{}");
-          if (!headers || Array.isArray(headers) || typeof headers !== "object")
-            throw Error("请求头必须是 JSON 对象");
+          const parsedHeaders = parseCurrentHeadersInput($("headers").value);
+          if (!parsedHeaders.ok) throw Error(parsedHeaders.error);
+          const headers = parsedHeaders.headers;
           let pathname = $("url").value.split(/[?#]/)[0];
           try {
             pathname = new URL($("url").value).pathname;
@@ -4845,6 +4894,8 @@
           const before = e && buildEndpointDefaults(e);
           config.module_urls = v.module_urls;
           config.global_headers = v.global_headers;
+          if (typeof v.global_headers_origin === "string")
+            config.global_headers_origin = v.global_headers_origin;
           if (Array.isArray(v.debug_envs)) config.debug_envs = v.debug_envs;
           if (typeof v.active_debug_env === "string")
             config.active_debug_env = v.active_debug_env;
@@ -5277,15 +5328,23 @@
         const base =
           $("url-mode").value === "manual" ? $("base_url").value.trim() : "";
         const headers = $("global_headers").value.trim();
+        const effectiveBase = base || projectDebugBase();
+        const approvedOrigin = headers ? urlOrigin(effectiveBase) : "";
         const nextEnvs = [
           ...(config.debug_envs || []).filter((x) => x.name !== name),
-          { name, base_url: base, global_headers: headers },
+          {
+            name,
+            base_url: base,
+            global_headers: headers,
+            headers_origin: approvedOrigin,
+          },
         ];
         send({
           op: "save-debug",
           modulePath: e?.module_path || "",
           baseUrl: base,
           headers,
+          headersOrigin: approvedOrigin,
           updateModuleDefault: false,
           debug_envs: nextEnvs,
           active_debug_env: name,

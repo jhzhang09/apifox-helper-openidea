@@ -914,6 +914,7 @@ fn apifox_branches_folders_and_export_http_md_ts_formats() {
             name: "Dev".into(),
             base_url: "http://localhost:8080".into(),
             global_headers: r#"{"X-{{secret:apifox_token}}":"1"}"#.into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1004,11 +1005,13 @@ fn debug_env_and_origin_credential_isolation() {
                 name: "EnvA".into(),
                 base_url: "https://svc-a.example:8443".into(),
                 global_headers: r#"{"Authorization":"Bearer a"}"#.into(),
+                ..Default::default()
             },
             DebugEnv {
                 name: "EnvB".into(),
                 base_url: "https://svc-b.example:9443".into(),
                 global_headers: String::new(),
+                ..Default::default()
             },
         ],
         active_debug_env: "EnvB".into(),
@@ -1017,4 +1020,96 @@ fn debug_env_and_origin_credential_isolation() {
     let (base, headers) = resolve_debug_defaults(&cfg, "", "http://localhost:8080");
     assert_eq!(base, "https://svc-b.example:9443");
     assert_eq!(headers, "");
+}
+
+#[test]
+fn auto_detected_port_change_and_missing_origin_strip_credentials() {
+    use apifox_helper_openidea::apifox::DebugEnv;
+    use apifox_helper_openidea::plugin::{build_command_debug_headers, resolve_debug_defaults};
+
+    // 1. Auto-mode env approved on 8080, branch switches to 9090
+    let auto_env_cfg = Config {
+        debug_envs: vec![DebugEnv {
+            name: "AutoLocal".into(),
+            base_url: String::new(),
+            global_headers: r#"{"Authorization":"Bearer token-8080","X-Trace":"t1"}"#.into(),
+            headers_origin: "http://localhost:8080".into(),
+        }],
+        active_debug_env: "AutoLocal".into(),
+        ..Default::default()
+    };
+    let (base_9090, headers_9090) =
+        resolve_debug_defaults(&auto_env_cfg, "", "http://localhost:9090");
+    assert_eq!(base_9090, "http://localhost:9090");
+    assert!(!headers_9090.contains("Authorization"));
+    assert!(headers_9090.contains("X-Trace"));
+
+    let cmd_9090 = build_command_debug_headers(
+        &auto_env_cfg,
+        "",
+        "http://localhost:9090",
+        "http://localhost:9090/ping",
+    );
+    assert!(!cmd_9090.iter().any(|[k, _]| k == "Authorization"));
+    assert!(cmd_9090.iter().any(|[k, v]| k == "X-Trace" && v == "t1"));
+
+    // Matching origin 8080 includes credential; editing submitted URL to 9090 strips it
+    let cmd_8080 = build_command_debug_headers(
+        &auto_env_cfg,
+        "",
+        "http://localhost:8080",
+        "http://localhost:8080/ping",
+    );
+    assert!(
+        cmd_8080
+            .iter()
+            .any(|[k, v]| k == "Authorization" && v == "Bearer token-8080")
+    );
+    let cmd_edited_9090 = build_command_debug_headers(
+        &auto_env_cfg,
+        "",
+        "http://localhost:8080",
+        "http://localhost:9090/ping",
+    );
+    assert!(!cmd_edited_9090.iter().any(|[k, _]| k == "Authorization"));
+
+    // 2. Missing headers_origin in auto mode strips credentials even on 8080
+    let missing_origin_cfg = Config {
+        debug_envs: vec![DebugEnv {
+            name: "LegacyAuto".into(),
+            base_url: String::new(),
+            global_headers: r#"{"Authorization":"Bearer legacy","X-Trace":"t2"}"#.into(),
+            headers_origin: String::new(),
+        }],
+        active_debug_env: "LegacyAuto".into(),
+        ..Default::default()
+    };
+    let (_, legacy_headers) =
+        resolve_debug_defaults(&missing_origin_cfg, "", "http://localhost:8080");
+    assert!(!legacy_headers.contains("Authorization"));
+    assert!(legacy_headers.contains("X-Trace"));
+    let legacy_cmd = build_command_debug_headers(
+        &missing_origin_cfg,
+        "",
+        "http://localhost:8080",
+        "http://localhost:8080/ping",
+    );
+    assert!(!legacy_cmd.iter().any(|[k, _]| k == "Authorization"));
+
+    // 3. Module default global_headers + global_headers_origin behaves identically
+    let mod_default_cfg = Config {
+        global_headers: r#"{"Authorization":"Bearer mod-8080","X-Trace":"t3"}"#.into(),
+        global_headers_origin: "http://localhost:8080".into(),
+        ..Default::default()
+    };
+    let (_, mod_9090) = resolve_debug_defaults(&mod_default_cfg, "", "http://localhost:9090");
+    assert!(!mod_9090.contains("Authorization"));
+    assert!(mod_9090.contains("X-Trace"));
+    let mod_cmd_9090 = build_command_debug_headers(
+        &mod_default_cfg,
+        "",
+        "http://localhost:9090",
+        "http://localhost:9090/ping",
+    );
+    assert!(!mod_cmd_9090.iter().any(|[k, _]| k == "Authorization"));
 }

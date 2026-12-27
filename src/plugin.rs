@@ -333,6 +333,7 @@ fn save_config(ctx: &Invocation, v: &Value) -> Result<(), Error> {
     let stored = load_config(ctx)?;
     config.module_urls = stored.module_urls;
     config.global_headers = stored.global_headers;
+    config.global_headers_origin = stored.global_headers_origin;
     config.base_url = stored.base_url;
     config.debug_envs = stored.debug_envs;
     config.active_debug_env = stored.active_debug_env;
@@ -1572,11 +1573,27 @@ pub fn is_credential_header(name: &str) -> bool {
     parts.windows(2).any(|w| w == ["api", "key"])
 }
 
-pub fn resolve_debug_defaults(
+fn strip_credential_headers_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) else {
+        return String::new();
+    };
+    map.retain(|k, _| !is_credential_header(k));
+    if map.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&Value::Object(map)).unwrap_or_default()
+    }
+}
+
+pub fn resolve_debug_defaults_with_origin(
     config: &Config,
     module_path: &str,
     detected_url: &str,
-) -> (String, String) {
+) -> (String, String, Option<String>) {
     let active = config.active_debug_env.trim();
     if !active.is_empty()
         && let Some(env) = config.debug_envs.iter().find(|e| e.name.trim() == active)
@@ -1586,7 +1603,18 @@ pub fn resolve_debug_defaults(
         } else {
             env.base_url.trim()
         };
-        return (base.to_string(), env.global_headers.clone());
+        let approved_origin = if !env.headers_origin.trim().is_empty() {
+            url_origin(&env.headers_origin)
+        } else if !env.base_url.trim().is_empty() {
+            url_origin(&env.base_url)
+        } else {
+            None
+        };
+        return (
+            base.to_string(),
+            env.global_headers.clone(),
+            approved_origin,
+        );
     }
     let manual = config
         .module_urls
@@ -1604,7 +1632,62 @@ pub fn resolve_debug_defaults(
     } else {
         manual
     };
-    (base.to_string(), config.global_headers.clone())
+    let approved_origin = if !config.global_headers_origin.trim().is_empty() {
+        url_origin(&config.global_headers_origin)
+    } else if !manual.is_empty() {
+        url_origin(manual)
+    } else {
+        None
+    };
+    (
+        base.to_string(),
+        config.global_headers.clone(),
+        approved_origin,
+    )
+}
+
+pub fn resolve_debug_defaults(
+    config: &Config,
+    module_path: &str,
+    detected_url: &str,
+) -> (String, String) {
+    let (base, raw_headers, approved_origin) =
+        resolve_debug_defaults_with_origin(config, module_path, detected_url);
+    let same_origin = approved_origin.is_some() && approved_origin == url_origin(&base);
+    let effective_headers = if same_origin {
+        raw_headers
+    } else {
+        strip_credential_headers_json(&raw_headers)
+    };
+    (base, effective_headers)
+}
+
+pub fn build_command_debug_headers(
+    config: &Config,
+    module_path: &str,
+    detected_url: &str,
+    submitted_url: &str,
+) -> Vec<[String; 2]> {
+    let (_base, default_headers, approved_origin) =
+        resolve_debug_defaults_with_origin(config, module_path, detected_url);
+    let same_origin = approved_origin.is_some() && approved_origin == url_origin(submitted_url);
+    let mut headers = Vec::new();
+    if !default_headers.trim().is_empty()
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(default_headers.trim())
+    {
+        for (k, v) in map {
+            if !same_origin && is_credential_header(&k) {
+                continue;
+            }
+            let s = v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            headers.push([k, s]);
+        }
+    }
+    headers.push(["Content-Type".into(), "application/json".into()]);
+    headers
 }
 
 pub fn debug_request(v: &Value) -> Result<HttpRequest, Error> {
@@ -1930,8 +2013,11 @@ impl Plugin for ApifoxHelper {
                     );
                 }
                 let config = load_config(ctx)?;
-                let (base, default_headers) =
-                    resolve_debug_defaults(&config, &ep.module_path, &export.detected_url);
+                let (base, _default_headers, _approved_origin) = resolve_debug_defaults_with_origin(
+                    &config,
+                    &ep.module_path,
+                    &export.detected_url,
+                );
                 let default_url = format!("{}{}", base.trim_end_matches('/'), ep.path);
                 let Some(url) = host::input("请求 URL（请替换路径参数）", Some(&default_url))?
                 else {
@@ -1953,25 +2039,12 @@ impl Plugin for ApifoxHelper {
                 } else {
                     None
                 };
-                let same_origin = url_origin(&default_url).is_some()
-                    && url_origin(&default_url) == url_origin(&url);
-                let mut headers = Vec::new();
-                if !default_headers.trim().is_empty()
-                    && let Ok(Value::Object(map)) =
-                        serde_json::from_str::<Value>(default_headers.trim())
-                {
-                    for (k, v) in map {
-                        if !same_origin && is_credential_header(&k) {
-                            continue;
-                        }
-                        let s = v
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_string());
-                        headers.push([k, s]);
-                    }
-                }
-                headers.push(["Content-Type".into(), "application/json".into()]);
+                let headers = build_command_debug_headers(
+                    &config,
+                    &ep.module_path,
+                    &export.detected_url,
+                    &url,
+                );
                 let response = send_debug(
                     &json!({"url":url,"method":ep.method,"headers":headers,"body":body}),
                 )?;
@@ -2239,10 +2312,45 @@ impl Views for ApifoxHelper {
                             config.module_urls.insert(module.into(), base.into());
                             config.global_headers =
                                 v["headers"].as_str().ok_or("缺少默认请求头")?.to_owned();
+                            let raw_origin = v
+                                .get("headersOrigin")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let normalized_origin = if let Some(o) = raw_origin {
+                                url_origin(o)
+                                    .ok_or_else(|| Error::Invalid("凭据授权源无效".into()))?
+                            } else if !base.is_empty() {
+                                url_origin(base).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            config.global_headers_origin =
+                                if config.global_headers.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    normalized_origin
+                                };
                         }
                         if let Some(raw_envs) = v.get("debug_envs") {
                             config.debug_envs = serde_json::from_value(raw_envs.clone())
                                 .map_err(|_| Error::Invalid("调试环境格式无效".into()))?;
+                            for env in &mut config.debug_envs {
+                                if env.global_headers.trim().is_empty() {
+                                    env.headers_origin.clear();
+                                } else if !env.headers_origin.trim().is_empty() {
+                                    env.headers_origin = url_origin(&env.headers_origin)
+                                        .ok_or_else(|| {
+                                            Error::Invalid(format!(
+                                                "调试环境「{}」凭据授权源无效",
+                                                env.name.trim()
+                                            ))
+                                        })?;
+                                } else if !env.base_url.trim().is_empty() {
+                                    env.headers_origin =
+                                        url_origin(&env.base_url).unwrap_or_default();
+                                }
+                            }
                         }
                         if let Some(active) = v.get("active_debug_env").and_then(Value::as_str) {
                             config.active_debug_env = active.trim().to_string();
@@ -2265,6 +2373,7 @@ impl Views for ApifoxHelper {
                             "op": "debug-saved",
                             "module_urls": config.module_urls,
                             "global_headers": config.global_headers,
+                            "global_headers_origin": config.global_headers_origin,
                             "debug_envs": config.debug_envs,
                             "active_debug_env": config.active_debug_env,
                         }))

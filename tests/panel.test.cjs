@@ -3203,3 +3203,164 @@ test("先改请求 URL 再保存环境认证头不向目标服务泄漏旧环境
   assert.equal(p.$("url").value, "https://svc-a.example:8443/ping");
   p.dom.window.close();
 });
+
+test("自动识别端口变化或缺少授权源时剥离凭据，复制 cURL 空白按空对象处理且无效 JSON 停止复制", () => {
+  const exported = {
+    detected_url: "http://localhost:8080",
+    endpoints: [
+      {
+        method: "GET",
+        path: "/ping",
+        handler: "PingController.ping",
+        file: "PingController.java",
+        line: 1,
+        operation: {
+          operationId: "ping",
+          summary: "健康检查",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+
+  // 1. 自动识别模式在 8080 保存凭据，切换到 9090 分支后自动剥离凭据并告警
+  const p = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: { base_url: "http://localhost:8080", global_headers: "" },
+    tokenSet: true,
+  });
+  p.reply({ op: "scan", export: exported });
+  p.$("debug-env-name").value = "Local";
+  p.$("global_headers").value =
+    '{"Authorization":"Bearer token-8080","X-Trace":"t1"}';
+  p.$("save-debug-env").click();
+  const saveReq = p.sent.at(-1);
+  assert.equal(saveReq.headersOrigin, "http://localhost:8080");
+  assert.equal(saveReq.debug_envs[0].headers_origin, "http://localhost:8080");
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    global_headers_origin: "",
+    debug_envs: saveReq.debug_envs,
+    active_debug_env: "Local",
+  });
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer token-8080",
+  );
+
+  // 同一工作目录切换到 server.port=9090
+  p.reply({
+    op: "scan",
+    export: { ...exported, detected_url: "http://localhost:9090" },
+  });
+  assert.equal(p.$("url").value, "http://localhost:9090/ping");
+  assert.deepEqual(JSON.parse(p.$("headers").value), { "X-Trace": "t1" });
+  assert.match(
+    p.$("debug-module").textContent,
+    /凭据仅授权于 http:\/\/localhost:8080/,
+  );
+  p.$("send").click();
+  assert.deepEqual(p.sent.at(-1).headers, [["X-Trace", "t1"]]);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+  p.$("copy-curl").click();
+  assert.doesNotMatch(p.sent.at(-1).text, /token-8080/);
+  p.reply({ op: "notice", message: "已复制" });
+  p.$("header-copy-http").click();
+  assert.doesNotMatch(p.sent.at(-1).text, /token-8080/);
+  p.reply({ op: "notice", message: "已复制" });
+
+  // 用户在 9090 显式重新保存后，授权源更新为 9090 并允许使用凭据
+  p.$("save-debug").click();
+  const resaveReq = p.sent.at(-1);
+  assert.equal(resaveReq.headersOrigin, "http://localhost:9090");
+  assert.equal(resaveReq.debug_envs[0].headers_origin, "http://localhost:9090");
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    global_headers_origin: "",
+    debug_envs: resaveReq.debug_envs,
+    active_debug_env: "Local",
+  });
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer token-8080",
+  );
+  p.dom.window.close();
+
+  // 2. 自动识别模式缺少 headers_origin 时，即使当前是 8080 也先移除凭据
+  const pLegacy = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {
+      base_url: "http://localhost:8080",
+      global_headers: "",
+      debug_envs: [
+        {
+          name: "LegacyAuto",
+          base_url: "",
+          global_headers: '{"Authorization":"Bearer legacy","X-Trace":"t2"}',
+        },
+      ],
+      active_debug_env: "LegacyAuto",
+    },
+    tokenSet: true,
+  });
+  pLegacy.reply({ op: "scan", export: exported });
+  assert.deepEqual(JSON.parse(pLegacy.$("headers").value), { "X-Trace": "t2" });
+  assert.match(pLegacy.$("debug-module").textContent, /缺少授权源/);
+  pLegacy.dom.window.close();
+
+  // 3. 维护者复现 #2：复制 cURL 时空白按空对象处理，无效 JSON 停止复制不回退默认认证头
+  const pCurl = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {
+      base_url: "http://localhost:8080",
+      global_headers: "",
+      debug_envs: [
+        {
+          name: "EnvA",
+          base_url: "https://svc-a.example:8443",
+          global_headers: '{"Authorization":"Bearer secret-a"}',
+          headers_origin: "https://svc-a.example:8443",
+        },
+      ],
+      active_debug_env: "EnvA",
+    },
+    tokenSet: true,
+  });
+  pCurl.reply({ op: "scan", export: exported });
+  pCurl.$("url").value = "https://svc-b.example:9443/ping";
+  pCurl.$("url").dispatchEvent(new pCurl.window.Event("blur"));
+  assert.deepEqual(JSON.parse(pCurl.$("headers").value), {});
+
+  pCurl.$("headers").value = " ";
+  pCurl.$("copy-curl").click();
+  assert.equal(pCurl.sent.at(-1).op, "copy");
+  assert.match(pCurl.sent.at(-1).text, /https:\/\/svc-b\.example:9443\/ping/);
+  assert.doesNotMatch(pCurl.sent.at(-1).text, /Authorization|secret-a/i);
+  pCurl.reply({ op: "notice", message: "已复制" });
+
+  pCurl.$("headers").value = " ";
+  pCurl.$("send").click();
+  assert.equal(pCurl.sent.at(-1).op, "debug");
+  assert.deepEqual(pCurl.sent.at(-1).headers, []);
+  pCurl.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  for (const bad of ["{invalid", "[]"]) {
+    pCurl.$("headers").value = bad;
+    const before = pCurl.sent.length;
+    pCurl.$("copy-curl").click();
+    assert.equal(pCurl.sent.length, before);
+    assert.equal(pCurl.$("status").classList.contains("error"), true);
+  }
+  pCurl.dom.window.close();
+});
