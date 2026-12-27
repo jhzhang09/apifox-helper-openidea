@@ -87,7 +87,7 @@ public ResponseEntity<Result<Page<User>>> list()
 1. 在 Apifox 的账号设置中创建 **API 访问令牌**。
 2. 在侧栏 **Apifox 设置 → 访问令牌** 中直接粘贴保存（或在 **Settings → Plugins → Apifox Helper for OpenIDEA → Secrets** 中配置 `Apifox Access Token`），允许 `secrets` 和 `net:api.apifox.com` 权限。
 
-   私有化部署：在侧栏 **Apifox 设置 → 私有化 API 地址** 填入管理员提供的 HTTPS 根地址（可带端口或反向代理前缀，不含接口路径），在 **私有化令牌** 中直接保存（或在插件 Secrets 中设置 `Apifox Private Access Token`），允许 `net:ask` 并授权目标主机。重新选择项目或手填项目 ID 后保存。留空切回公网；该地址不改变接口调试地址。私有化令牌是插件级密钥，多个私服不分别保存令牌；切换实例前请更换对应令牌。
+   私有化部署：在侧栏 **Apifox 设置 → 私有化 API 地址** 填入管理员提供的 HTTPS 根地址（可带端口或反向代理前缀，不含接口路径），在 **私有化令牌** 中直接保存（或在插件 Secrets 中设置 `Apifox Private Access Token`），允许 `net:ask` 并授权目标主机。重新选择项目或手填项目 ID 后保存。留空切回公网；该地址不改变接口调试地址。私有化令牌是插件级密钥，保存时会绑定到当时的私有化 API 根地址；在其他私有化实例或未绑定状态下，插件会阻止自动查询与上传，需为当前服务器重新保存令牌后再使用。
 
 3. 打开侧栏 **Apifox 设置 → 同步项目**。首次点开自动加载项目，可按项目名、团队或 ID 搜索；选中后弹层自动收起，也可以手动填写 ID。
 4. 按需填写接口目录、模型目录、分支和默认模块 ID；多模块项目可在 **模块映射** 区点击 **获取 Apifox 模块** 为每个本地模块选择目标 Apifox 模块并设置上传路径前缀（留空沿用模块目录或根目录 `.apifox-helper.properties` 中的静态 `class.prefix.path`），点击 **保存项目配置**。调试地址和默认请求头在接口的 **调试 → 调试设置** 中单独保存。

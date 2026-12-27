@@ -3219,15 +3219,21 @@
         const curUrl = $("url").value;
         const curUrlOrigin = urlOrigin(curUrl);
         let curHeaders = $("headers").value;
+        const parsedHeaders = parseCurrentHeadersInput(curHeaders);
+        const hasSensitive =
+          !parsedHeaders.ok ||
+          Object.keys(parsedHeaders.headers).some(isCredentialHeader);
+        let draftHeadersOrigin = lastHeadersOrigin;
         if (
-          lastHeadersOrigin &&
-          curUrlOrigin &&
-          lastHeadersOrigin !== curUrlOrigin
+          hasSensitive &&
+          (!draftHeadersOrigin ||
+            !curUrlOrigin ||
+            draftHeadersOrigin !== curUrlOrigin)
         ) {
-          const parsedHeaders = parseCurrentHeadersInput(curHeaders);
           curHeaders = parsedHeaders.ok
             ? stripCredentialHeadersFromJson(curHeaders).text
             : "{}";
+          draftHeadersOrigin = curUrlOrigin;
         }
         const curBody = $("body").value;
         const curResponse = $("response").textContent;
@@ -3246,17 +3252,56 @@
             body: curBody,
             response: curResponse,
             origin: curUrlOrigin,
+            headersOrigin: draftHeadersOrigin,
           });
         } else {
           debugDrafts.delete(key);
         }
       }
+      function canRestoreDraft(draft, nextOrigin) {
+        if (!draft) return false;
+        const parsed = parseCurrentHeadersInput(draft.headers);
+        const hasSensitive =
+          !parsed.ok || Object.keys(parsed.headers).some(isCredentialHeader);
+        if (hasSensitive) {
+          return (
+            Boolean(draft.headersOrigin) &&
+            Boolean(nextOrigin) &&
+            draft.headersOrigin === nextOrigin &&
+            urlOrigin(draft.url) === nextOrigin
+          );
+        }
+        return !draft.origin || !nextOrigin || draft.origin === nextOrigin;
+      }
       function syncHeadersOrigin(nextUrl, notify = false) {
         const nextOrigin = urlOrigin(nextUrl);
+        const parsed = parseCurrentHeadersInput($("headers").value);
+        if (!parsed.ok) {
+          if (
+            (lastHeadersOrigin && nextOrigin !== lastHeadersOrigin) ||
+            (!lastHeadersOrigin && $("headers").value.trim())
+          ) {
+            $("headers").value = "{}";
+            validateJsonField("headers", "headers-hint");
+            if (result?.endpoints[activeEndpointIndex])
+              renderDebugParams(result.endpoints[activeEndpointIndex]);
+            setHeadersOrigin(nextOrigin, "{}");
+            if (notify) {
+              status(
+                "目标地址已变更且当前请求头 JSON 无效，已清空旧请求头以防跨源泄漏凭据",
+              );
+            }
+          }
+          return;
+        }
+        const hasSensitive = Object.keys(parsed.headers).some(
+          isCredentialHeader,
+        );
         if (
-          lastHeadersOrigin &&
-          nextOrigin &&
-          lastHeadersOrigin !== nextOrigin
+          hasSensitive &&
+          (!lastHeadersOrigin ||
+            !nextOrigin ||
+            lastHeadersOrigin !== nextOrigin)
         ) {
           const stripped = stripCredentialHeadersFromJson($("headers").value);
           if (stripped.changed) {
@@ -3266,12 +3311,16 @@
               renderDebugParams(result.endpoints[activeEndpointIndex]);
             if (notify) {
               status(
-                "目标地址的协议、主机或端口已变更，已自动清空旧环境的凭据请求头",
+                "目标地址的协议、主机或端口已变更或缺失授权源，已自动清空旧环境的自定义/凭据请求头",
               );
             }
           }
         }
-        if (nextOrigin) setHeadersOrigin(nextOrigin, $("headers").value);
+        if (nextOrigin) {
+          setHeadersOrigin(nextOrigin, $("headers").value);
+        } else if (!hasSensitive) {
+          setHeadersOrigin("", $("headers").value);
+        }
       }
       function parseGlobalHeaders(e, targetOrigin) {
         const env = activeDebugEnv();
@@ -3530,9 +3579,10 @@
           headersObj = parsedHeaders.headers;
           const curUrlOrigin = urlOrigin(url);
           if (
-            lastHeadersOrigin &&
-            curUrlOrigin &&
-            lastHeadersOrigin !== curUrlOrigin
+            Object.keys(headersObj).some(isCredentialHeader) &&
+            (!lastHeadersOrigin ||
+              !curUrlOrigin ||
+              lastHeadersOrigin !== curUrlOrigin)
           ) {
             for (const k of Object.keys(headersObj)) {
               if (isCredentialHeader(k)) delete headersObj[k];
@@ -3644,23 +3694,24 @@
         const draft = !resetDraft
           ? debugDrafts.get(debugDraftKey(nextId))
           : null;
-        if (
-          draft &&
-          (!draft.origin || !nextOrigin || draft.origin === nextOrigin)
-        ) {
+        if (canRestoreDraft(draft, nextOrigin)) {
           $("method").value = draft.method;
           $("url").value = draft.url;
           $("headers").value = draft.headers;
           $("body").value = draft.body;
           $("response").textContent = draft.response;
+          setHeadersOrigin(
+            draft.headersOrigin || urlOrigin($("url").value),
+            $("headers").value,
+          );
         } else {
           $("method").value = nextDefaults.method;
           $("url").value = nextDefaults.url;
           $("headers").value = nextDefaults.headers;
           $("body").value = nextDefaults.body;
           $("response").textContent = "尚未发送请求";
+          setHeadersOrigin(nextOrigin, nextDefaults.headers);
         }
-        setHeadersOrigin(urlOrigin($("url").value), $("headers").value);
         validateJsonField("headers", "headers-hint");
         validateJsonField("body", "body-hint");
         renderDebugParams(e);
@@ -3692,6 +3743,49 @@
       function activeTokenTarget() {
         return $("private_api_url").value.trim() ? "private" : "public";
       }
+      function normalizedPrivateServerUrl(raw) {
+        const s = String(raw || "").trim();
+        if (!s || s.includes("?") || s.includes("#")) return "";
+        try {
+          const u = new URL(s);
+          if (
+            u.protocol !== "https:" ||
+            !u.hostname ||
+            u.username ||
+            u.password ||
+            u.search ||
+            u.hash ||
+            u.hostname.toLowerCase() === "api.apifox.com"
+          ) {
+            return "";
+          }
+          return u.href.replace(/\/+$/, "");
+        } catch {
+          return "";
+        }
+      }
+      function privateTokenMatchesServer() {
+        const current = normalizedPrivateServerUrl($("private_api_url").value);
+        const bound = normalizedPrivateServerUrl(
+          tokenFlags.privateTokenServer || "",
+        );
+        return Boolean(current) && Boolean(bound) && current === bound;
+      }
+      function privateTokenMismatchMessage() {
+        if (activeTokenTarget() !== "private" || !tokenFlags.privateTokenSet)
+          return "";
+        if (privateTokenMatchesServer()) return "";
+        const bound = normalizedPrivateServerUrl(
+          tokenFlags.privateTokenServer || "",
+        );
+        const current = normalizedPrivateServerUrl($("private_api_url").value);
+        if (bound) {
+          return current
+            ? `当前私有化令牌绑定于 ${bound}，与当前服务器 ${current} 不一致；已阻止自动请求，请为当前服务器重新保存私有化令牌。`
+            : `当前私有化令牌绑定于 ${bound}，请先填写有效的 HTTPS 私有化 API 根地址后重新保存私有化令牌。`;
+        }
+        return "当前私有化令牌尚未绑定此私有化服务器地址；为防止跨实例误发令牌，已阻止自动请求，请在此重新保存私有化令牌。";
+      }
       function tokenHint() {
         const privateMode = activeTokenTarget() === "private";
         const label = privateMode
@@ -3700,18 +3794,23 @@
         const isSet = Boolean(
           privateMode ? tokenFlags.privateTokenSet : tokenFlags.tokenSet,
         );
+        const mismatch = privateTokenMismatchMessage();
         $("token-label").textContent = privateMode ? "私有化令牌" : "访问令牌";
         $("token-input").placeholder = isSet
-          ? "已设置，输入新令牌可覆盖"
+          ? mismatch
+            ? "输入当前私有化服务器的新令牌并保存"
+            : "已设置，输入新令牌可覆盖"
           : privateMode
             ? "粘贴私有化 Apifox 访问令牌"
             : "粘贴 Apifox API 访问令牌";
         $("clear-token").classList.toggle("hidden", !isSet);
-        $("token").textContent = isSet
-          ? label + " 已保存在系统密钥库。"
-          : "未设置 " +
-            label +
-            "。可在此直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置（需允许 secrets 权限）。";
+        $("token").textContent = mismatch
+          ? mismatch
+          : isSet
+            ? label + " 已保存在系统密钥库。"
+            : "未设置 " +
+              label +
+              "。可在此直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置（需允许 secrets 权限）。";
       }
       $("save-token").onclick = () => {
         if (busy) return;
@@ -3721,10 +3820,14 @@
           $("token-input").focus();
           return;
         }
+        const target = activeTokenTarget();
         send({
           op: "save-token",
-          target: activeTokenTarget(),
+          target,
           value,
+          ...(target === "private"
+            ? { private_api_url: $("private_api_url").value.trim() }
+            : {}),
         });
       };
       $("clear-token").onclick = () => {
@@ -3804,8 +3907,15 @@
           !$("project-picker").classList.contains("hidden") &&
           !projectsLoaded &&
           !busy
-        )
-          refreshProjects();
+        ) {
+          const mismatch = privateTokenMismatchMessage();
+          if (mismatch) {
+            projectListMessage = mismatch;
+            renderProjects();
+          } else {
+            refreshProjects();
+          }
+        }
       }
       function manualBase(e) {
         const key = e.module_path || "";
@@ -4468,8 +4578,15 @@
         $("project-trigger").setAttribute("aria-expanded", "true");
         renderProjects();
         $("project-filter").focus({ preventScroll: true });
-        if (!projectsLoaded && pendingAction !== "list-projects")
-          refreshProjects();
+        if (!projectsLoaded && pendingAction !== "list-projects") {
+          const mismatch = privateTokenMismatchMessage();
+          if (mismatch) {
+            projectListMessage = mismatch;
+            renderProjects();
+          } else {
+            refreshProjects();
+          }
+        }
       }
       function refreshProjects() {
         if (busy) return;
@@ -4723,10 +4840,10 @@
           }
           const targetOrigin = urlOrigin($("url").value);
           if (
-            lastHeadersOrigin &&
-            targetOrigin &&
-            lastHeadersOrigin !== targetOrigin &&
-            Object.keys(headers).some(isCredentialHeader)
+            Object.keys(headers).some(isCredentialHeader) &&
+            (!lastHeadersOrigin ||
+              !targetOrigin ||
+              lastHeadersOrigin !== targetOrigin)
           ) {
             const stripped = stripCredentialHeadersFromJson($("headers").value);
             $("headers").value = stripped.text;
@@ -4735,7 +4852,7 @@
             if (result?.endpoints[activeEndpointIndex])
               renderDebugParams(result.endpoints[activeEndpointIndex]);
             status(
-              "目标地址的协议、主机或端口已变更，已自动清空旧凭据请求头，请确认请求头后重新发送",
+              "目标地址的协议、主机或端口已变更或缺少凭据授权源，已自动清空旧自定义/凭据请求头，请确认请求头后重新发送",
               true,
             );
             return;
@@ -4750,6 +4867,7 @@
             url: $("url").value,
             headers: $("headers").value,
             body: $("body").value,
+            headersOrigin: targetOrigin,
           };
           send({
             op: "debug",
@@ -4898,6 +5016,7 @@
             ...tokenFlags,
             tokenSet: v.tokenSet,
             privateTokenSet: v.privateTokenSet,
+            privateTokenServer: v.privateTokenServer ?? "",
           };
           tokenHint();
           clearServerProjects();
@@ -5071,6 +5190,7 @@
                 body: defaults.body,
                 response: formatted,
                 origin: targetOrigin || urlOrigin(defaults.url),
+                headersOrigin: urlOrigin(defaults.url),
               });
             }
           }
@@ -5296,23 +5416,24 @@
           const draft = debugDrafts.get(
             debugDraftKey(e.operation.operationId, name),
           );
-          if (
-            draft &&
-            (!draft.origin || !nextOrigin || draft.origin === nextOrigin)
-          ) {
+          if (canRestoreDraft(draft, nextOrigin)) {
             $("method").value = draft.method;
             $("url").value = draft.url;
             $("headers").value = draft.headers;
             $("body").value = draft.body;
             $("response").textContent = draft.response;
+            setHeadersOrigin(
+              draft.headersOrigin || urlOrigin($("url").value),
+              $("headers").value,
+            );
           } else {
             $("method").value = nextDefaults.method;
             $("url").value = nextDefaults.url;
             $("headers").value = nextDefaults.headers;
             $("body").value = nextDefaults.body;
             $("response").textContent = "尚未发送请求";
+            setHeadersOrigin(nextOrigin, nextDefaults.headers);
           }
-          setHeadersOrigin(urlOrigin($("url").value), $("headers").value);
           validateJsonField("headers", "headers-hint");
           validateJsonField("body", "body-hint");
           renderDebugParams(e);
@@ -5394,12 +5515,18 @@
       );
       $("headers").addEventListener("input", () => {
         validateJsonField("headers", "headers-hint");
+        const parsed = parseCurrentHeadersInput($("headers").value);
+        if (!parsed.ok) return;
         const curOrigin = urlOrigin($("url").value);
         if (!curOrigin) return;
+        const hasSensitive = Object.keys(parsed.headers).some(
+          isCredentialHeader,
+        );
         if (
-          !lastHeadersOrigin ||
           lastHeadersOrigin === curOrigin ||
-          !hasLeftoverOriginCreds($("headers").value)
+          !hasSensitive ||
+          (Boolean(lastHeadersOrigin) &&
+            !hasLeftoverOriginCreds($("headers").value))
         ) {
           setHeadersOrigin(curOrigin, $("headers").value);
         }
@@ -5441,7 +5568,10 @@
         $("headers").value = item.headers;
         $("body").value = item.body;
         $("response").textContent = item.response;
-        setHeadersOrigin(urlOrigin(item.url), item.headers);
+        setHeadersOrigin(
+          item.headersOrigin || urlOrigin(item.url),
+          item.headers,
+        );
         validateJsonField("headers", "headers-hint");
         validateJsonField("body", "body-hint");
         if (result?.endpoints[activeEndpointIndex])

@@ -371,6 +371,7 @@ fn config_state(ctx: &Invocation) -> Result<Value, Error> {
         "uiPrefs": load_ui_prefs(),
         "tokenSet": host::secret_is_set("apifox_token"),
         "privateTokenSet": host::secret_is_set("apifox_private_token"),
+        "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
         "projectRoot": project(ctx)?.root()?,
         "syncedFingerprints": load_sync_fingerprints(&project(ctx)?.root()?),
     }))
@@ -1468,15 +1469,8 @@ fn configure(ctx: &Invocation) -> Result<Option<String>, Error> {
         &key(ctx)?,
         &serde_json::to_string(&c).map_err(|e| Error::Invalid(e.to_string()))?,
     )?;
-    if !host::secret_is_set(c.token_name()) {
-        host::notify(
-            NotificationLevel::Info,
-            "Apifox Helper",
-            &format!(
-                "项目配置已保存。请在侧栏「Apifox 设置」保存令牌，或在 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中设置 {}。",
-                c.token_name()
-            ),
-        );
+    if let Err(err) = apifox::ensure_token_ready(&c) {
+        host::notify(NotificationLevel::Info, "Apifox Helper", &err.to_string());
     }
     Ok(Some("Apifox 项目配置已保存".into()))
 }
@@ -2222,12 +2216,35 @@ impl Views for ApifoxHelper {
                         if raw.contains(['\r', '\n']) || raw.len() > MAX_TOKEN_BYTES {
                             return Err(Error::Invalid("访问令牌格式无效".into()));
                         }
+                        let bound_server = if secret_name == "apifox_private_token" {
+                            let raw_url = v
+                                .get("private_api_url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    load_config(ctx)
+                                        .map(|c| c.private_api_url)
+                                        .unwrap_or_default()
+                                });
+                            Some(apifox::normalize_private_server(&raw_url)?)
+                        } else {
+                            None
+                        };
                         host::secret_set(secret_name, raw)
                             .map_err(|e| map_secret_error(secret_name, e))?;
+                        if let Some(ref server) = bound_server
+                            && let Err(err) = apifox::set_bound_private_token_server(server)
+                        {
+                            let _ = apifox::clear_bound_private_token_server();
+                            return Err(err);
+                        }
                         Ok(json!({
                             "op": "token-updated",
                             "tokenSet": host::secret_is_set("apifox_token"),
                             "privateTokenSet": host::secret_is_set("apifox_private_token"),
+                            "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
                             "message": format!("{label} 已保存到系统密钥库"),
                         }))
                     }
@@ -2235,10 +2252,14 @@ impl Views for ApifoxHelper {
                         let (secret_name, label) = secret_target(v["target"].as_str())?;
                         host::secret_delete(secret_name)
                             .map_err(|e| map_secret_error(secret_name, e))?;
+                        if secret_name == "apifox_private_token" {
+                            apifox::clear_bound_private_token_server()?;
+                        }
                         Ok(json!({
                             "op": "token-updated",
                             "tokenSet": host::secret_is_set("apifox_token"),
                             "privateTokenSet": host::secret_is_set("apifox_private_token"),
+                            "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
                             "message": format!("{label} 已从系统密钥库清除"),
                         }))
                     }
@@ -2256,6 +2277,7 @@ impl Views for ApifoxHelper {
                                 .or_else(|| b.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
                         }
                         let server = config.server()?;
+                        apifox::ensure_token_ready(&config)?;
                         let mut notices = Vec::new();
                         let branches = match apifox::list_branches(&config) {
                             Ok(list) => list,

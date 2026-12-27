@@ -1,6 +1,6 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.31"
+version = "0.1.32"
 description = """
 从 Java / Kotlin 源码静态生成 OpenAPI 3.0.3 文档，在 OpenIDEA 常驻侧栏中预览嵌套请求/响应模型、调试 HTTP 接口，并一键同步到 Apifox（支持公网与私有化部署）。
 
@@ -24,15 +24,15 @@ authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
 change-notes = """
-### 0.1.31 (2026-12-27)
+### 0.1.32 (2026-12-27)
 
 #### 安全与缺陷修复
-- **非敏感头白名单与零隐式源推断**（响应社区 PR #1142 第 4 轮审核）：
-  - 移除读取时从 `module_urls` / `env.base_url` 推断授权源的回退逻辑，避免从 `0.1.26` 升级的多模块旧配置将模块 A 的共享凭据误发给模块 B；缺少显式 `global_headers_origin` / `headers_origin` 时先移除敏感/自定义请求头，待用户确认目标源后重新保存绑定。
-  - 将跨源头判断由黑名单改为严格非敏感头白名单（`Accept`、`Content-Type`、`Cache-Control`、`X-Request-Id`、`X-Trace-Id` 等），所有自定义请求头（如 `X-Access-Key`）默认绑定到已授权源。
-  - 保留 `0.1.28`–`0.1.30` 全部调试环境与跨源隔离防护。
+- **独立跟踪凭据授权源并 fail-closed 拦截跨源重绑**（响应社区 PR #1142 第 5 轮审核）：
+  - 调试草稿独立保存与校验 `headersOrigin`；在清空「请求 URL」后切换接口再切回并改填其他地址、或编辑期间破坏请求头 JSON 后变更 URL 再补回发送等顺序下，遇到来源缺失、目标变更或无法解析时自动清除旧凭据或阻止发送，防止旧认证头被重新绑定到新源。
+- **私有化访问令牌绑定服务器根地址**（响应社区 PR #1142 第 5 轮审核）：
+  - 保存 `apifox_private_token` 时在插件级存储记录对应的规范化 HTTPS 私服根地址（`private-token-server`）；查询项目、模块、分支、目录与上传前均校验绑定关系，跨实例或未绑定时阻止发包并提示重新保存，侧栏展开项目选择器也不再自动向其他私服发请求。
 
-#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.30）
+#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.31）
 - **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹，自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关，支持跨 Controller 勾选批量上传、仅上传变更或导出 YAML / `.http`。
 - **在线分支与目录选择 + 上传前明细预览**：在高级同步选项中新增「获取目录与分支」，同步确认弹窗补充即将同步的接口清单预览。
 - **多格式导出与快捷复制**：新增 `.http` 请求文件、Markdown 文档与 TypeScript 类型定义（`.d.ts`）的导出与单接口快捷复制。

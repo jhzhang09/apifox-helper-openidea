@@ -1756,11 +1756,13 @@ test("侧栏直接保存与清除访问令牌，不污染配置脏状态与项�
     op: "save-token",
     target: "private",
     value: "priv-token",
+    private_api_url: "https://apifox.internal",
   });
   p.reply({
     op: "token-updated",
     tokenSet: true,
     privateTokenSet: true,
+    privateTokenServer: "https://apifox.internal",
     message: "Apifox Private Access Token 已保存到系统密钥库",
   });
   assert.equal(p.$("clear-token").classList.contains("hidden"), false);
@@ -1775,6 +1777,7 @@ test("侧栏直接保存与清除访问令牌，不污染配置脏状态与项�
     op: "token-updated",
     tokenSet: true,
     privateTokenSet: false,
+    privateTokenServer: "",
     message: "Apifox Private Access Token 已从系统密钥库清除",
   });
   assert.equal(p.$("clear-token").classList.contains("hidden"), true);
@@ -3486,4 +3489,136 @@ test("双模块旧配置缺少授权源时移除共享凭据，自定义密钥�
   );
   assert.equal(JSON.parse(p.$("headers").value)["X-Trace"], "t1");
   p.dom.window.close();
+});
+
+test("空 URL 往返与失焦前破坏 JSON 均不重绑旧凭据，私有化令牌跨实例阻止自动查询", () => {
+  const state = localState("/project", "100");
+  state.config.module_urls = { mod: "http://localhost:8080" };
+  state.config.global_headers = JSON.stringify({
+    Authorization: "Bearer secret-8080",
+  });
+  state.config.global_headers_origin = "http://localhost:8080";
+  const p = panel(state);
+  const exported = {
+    detected_url: "http://localhost:8080",
+    document: { openapi: "3.0.3", components: { schemas: {} } },
+    endpoints: [
+      {
+        module: "mod",
+        module_path: "mod",
+        controller: "PingController",
+        handler: "ping",
+        method: "GET",
+        path: "/ping",
+        file: "PingController.java",
+        line: 1,
+        warnings: [],
+        notices: [],
+        operation: {
+          operationId: "ping",
+          summary: "ping",
+          parameters: [],
+          responses: { 200: { description: "ok" } },
+        },
+      },
+      {
+        module: "mod",
+        module_path: "mod",
+        controller: "PingController",
+        handler: "other",
+        method: "GET",
+        path: "/other",
+        file: "PingController.java",
+        line: 2,
+        warnings: [],
+        notices: [],
+        operation: {
+          operationId: "other",
+          summary: "other",
+          parameters: [],
+          responses: { 200: { description: "ok" } },
+        },
+      },
+    ],
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exported });
+
+  // 1A（无 blur）：清空 URL -> 切走再切回 -> 填入 9090 -> 发送，不得带出 8080 的 Authorization
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer secret-8080",
+  );
+  p.$("url").value = "";
+  p.$("list").querySelector('[data-endpoint="1"] .endpoint-title').click();
+  p.$("list").querySelector('[data-endpoint="0"] .endpoint-title').click();
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  p.$("url").value = "http://localhost:9090/ping";
+  p.$("url").dispatchEvent(new p.window.Event("blur"));
+  p.$("send").click();
+  assert.equal(p.sent.at(-1).op, "debug");
+  assert.deepEqual(p.sent.at(-1).headers, []);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 1A（有 blur）：清空 URL 立即触发剥离
+  p.$("reset-debug").click();
+  p.$("url").value = "";
+  p.$("url").dispatchEvent(new p.window.Event("blur"));
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  p.$("list").querySelector('[data-endpoint="1"] .endpoint-title').click();
+  p.$("list").querySelector('[data-endpoint="0"] .endpoint-title').click();
+  p.$("url").value = "http://localhost:9090/ping";
+  p.$("send").click();
+  assert.equal(p.sent.at(-1).op, "debug");
+  assert.deepEqual(p.sent.at(-1).headers, []);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 1B（有 blur）：删掉 JSON 末尾 } -> 改到 9090 并 blur -> 旧请求头应被清空为 {}
+  p.$("reset-debug").click();
+  const validHeaders = p.$("headers").value;
+  p.$("headers").value = validHeaders.slice(0, -1);
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  p.$("url").value = "http://localhost:9090/ping";
+  p.$("url").dispatchEvent(new p.window.Event("blur"));
+  assert.equal(p.$("headers").value, "{}");
+
+  // 1B（无 blur）：删掉 } -> 改到 9090 不 blur -> 补回 } -> 点击发送，必须拦截并剥离旧凭据
+  p.$("reset-debug").click();
+  const fullHeaders = p.$("headers").value;
+  p.$("headers").value = fullHeaders.slice(0, -1);
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  p.$("url").value = "http://localhost:9090/ping";
+  p.$("headers").value = fullHeaders;
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  const beforeSend = p.sent.length;
+  p.$("send").click();
+  assert.equal(p.sent.length, beforeSend);
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  assert.match(p.$("status").textContent, /已自动清空旧自定义\/凭据请求头/);
+  p.dom.window.close();
+
+  // 2. 私有化令牌绑定到私服 A，打开私服 B 项目首次展开项目选择器不得自动发送 list-projects
+  const pb = panel({
+    op: "config",
+    projectRoot: "/project-b",
+    config: {
+      private_api_url: "https://priv-b.example",
+      project_id: "100",
+    },
+    tokenSet: false,
+    privateTokenSet: true,
+    privateTokenServer: "https://priv-a.example",
+  });
+  pb.$("settings-toggle").click();
+  const beforeOpen = pb.sent.length;
+  pb.$("project-trigger").click();
+  assert.equal(
+    pb.sent.slice(beforeOpen).some((m) => m.op === "list-projects"),
+    false,
+  );
+  assert.match(pb.$("project-list-status").textContent, /不一致/);
+  assert.match(pb.$("token").textContent, /priv-a\.example/);
+  assert.match(pb.$("token").textContent, /priv-b\.example/);
+  pb.dom.window.close();
 });

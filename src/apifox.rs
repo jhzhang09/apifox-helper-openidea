@@ -339,15 +339,66 @@ pub fn parse_teams(
     }
     Ok(teams)
 }
-pub fn list_projects(config: &Config) -> Result<ProjectList, Error> {
-    let request = project_list_request(config, false)?;
-    if !host::secret_is_set(config.token_name()) {
+pub const PRIVATE_TOKEN_SERVER_KEY: &str = "private-token-server";
+
+pub fn normalize_private_server(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请先填写私有化 Apifox API 根地址再保存私有化令牌".into());
+    }
+    Config {
+        private_api_url: trimmed.into(),
+        ..Config::default()
+    }
+    .server()
+}
+
+pub fn bound_private_token_server() -> Option<String> {
+    let raw = host::storage::get(PRIVATE_TOKEN_SERVER_KEY).ok()??;
+    normalize_private_server(&raw).ok()
+}
+
+pub fn set_bound_private_token_server(server: &str) -> Result<(), Error> {
+    let normalized = normalize_private_server(server)?;
+    host::storage::set(PRIVATE_TOKEN_SERVER_KEY, &normalized)
+}
+
+pub fn clear_bound_private_token_server() -> Result<(), Error> {
+    host::storage::delete(PRIVATE_TOKEN_SERVER_KEY)
+}
+
+pub fn ensure_token_ready(config: &Config) -> Result<(), Error> {
+    let server = config.server()?;
+    let token_name = config.token_name();
+    if !host::secret_is_set(token_name) {
         return Err(format!(
-            "未设置访问令牌（{}）。请点右上角「Apifox 设置」直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置，并允许 secrets 与目标服务器网络权限",
-            config.token_name()
+            "未设置访问令牌（{token_name}）。请点右上角「Apifox 设置」直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置，并允许 secrets 与目标服务器网络权限"
         )
         .into());
     }
+    if token_name == "apifox_private_token" {
+        match bound_private_token_server() {
+            Some(bound) if bound == server => {}
+            Some(bound) => {
+                return Err(format!(
+                    "当前私有化访问令牌（apifox_private_token）绑定于 {bound}，与当前服务器 {server} 不一致；为防止跨实例误发令牌，请在侧栏「Apifox 设置」为当前服务器重新保存私有化令牌"
+                )
+                .into());
+            }
+            None => {
+                return Err(format!(
+                    "私有化访问令牌（apifox_private_token）尚未绑定当前私有化服务器（{server}）；为防止跨实例误发令牌，请在侧栏「Apifox 设置」填写该私服地址并重新保存私有化令牌"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn list_projects(config: &Config) -> Result<ProjectList, Error> {
+    let request = project_list_request(config, false)?;
+    ensure_token_ready(config)?;
     let response = host::fetch(&request)?;
     let mut projects = parse_projects(response.status, &response.text())?;
     let mut notices = Vec::new();
@@ -426,13 +477,7 @@ pub fn parse_modules(status: u16, body: &str) -> Result<Vec<RemoteModule>, Error
 
 pub fn list_modules(config: &Config) -> Result<Vec<RemoteModule>, Error> {
     let request = module_list_request(config)?;
-    if !host::secret_is_set(config.token_name()) {
-        return Err(format!(
-            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取模块列表",
-            config.token_name()
-        )
-        .into());
-    }
+    ensure_token_ready(config)?;
     let response = host::fetch(&request)?;
     parse_modules(response.status, &response.text())
 }
@@ -499,13 +544,7 @@ pub fn parse_branches(status: u16, body: &str) -> Result<Vec<RemoteBranch>, Erro
 
 pub fn list_branches(config: &Config) -> Result<Vec<RemoteBranch>, Error> {
     let request = branch_list_request(config)?;
-    if !host::secret_is_set(config.token_name()) {
-        return Err(format!(
-            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取分支列表",
-            config.token_name()
-        )
-        .into());
-    }
+    ensure_token_ready(config)?;
     let response = host::fetch(&request)?;
     parse_branches(response.status, &response.text())
 }
@@ -594,13 +633,7 @@ pub fn parse_folders(status: u16, body: &str, schema: bool) -> Result<Vec<Remote
 
 pub fn list_folders(config: &Config, schema: bool) -> Result<Vec<RemoteFolder>, Error> {
     let request = folder_list_request(config, schema)?;
-    if !host::secret_is_set(config.token_name()) {
-        return Err(format!(
-            "未设置访问令牌（{}）。请先在侧栏「Apifox 设置」保存令牌，再获取目录列表",
-            config.token_name()
-        )
-        .into());
-    }
+    ensure_token_ready(config)?;
     let response = host::fetch(&request)?;
     parse_folders(response.status, &response.text(), schema)
 }
@@ -781,13 +814,8 @@ pub fn outcome(status: u16, body: &str) -> Result<String, Error> {
     Ok(summary)
 }
 pub fn upload(config: &Config, doc: &Value) -> Result<String, Error> {
-    if !host::secret_is_set(config.token_name()) {
-        return Err(format!(
-            "未设置访问令牌（{}）。请在侧栏「Apifox 设置」保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置",
-            config.token_name()
-        )
-        .into());
-    }
-    let resp = host::fetch(&import_request(config, doc)?)?;
+    let request = import_request(config, doc)?;
+    ensure_token_ready(config)?;
+    let resp = host::fetch(&request)?;
     outcome(resp.status, &resp.text())
 }
