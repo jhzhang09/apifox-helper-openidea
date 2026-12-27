@@ -1719,6 +1719,7 @@
         pendingDebugEnvName = "",
         pendingDebugOrigin = "",
         lastHeadersOrigin = "",
+        lastOriginCreds = new Map(),
         lastConfirmedAction = null,
         configDirty = false,
         result = null,
@@ -1943,7 +1944,7 @@
           if (!cached) pendingFocus = null;
         } else {
           updateDetailHeader(null);
-          lastHeadersOrigin = "";
+          setHeadersOrigin("");
           $("json").textContent = "";
           $("spec-schemas").replaceChildren();
           $("debug-params").replaceChildren();
@@ -2171,6 +2172,7 @@
             activeEndpointIndex,
             debugDrafts: new Map(debugDrafts),
             lastHeadersOrigin,
+            lastOriginCreds: new Map(lastOriginCreds),
             config,
             configDirty,
             moduleDrafts: new Map(
@@ -2196,7 +2198,7 @@
         pendingDebugOperationId = null;
         pendingDebugEnvName = "";
         pendingDebugOrigin = "";
-        lastHeadersOrigin = "";
+        setHeadersOrigin("");
         lastConfirmedAction = null;
         clearConfirm();
         lock(false);
@@ -2313,6 +2315,9 @@
           $("response").textContent = saved.response;
           lastHeadersOrigin =
             saved.lastHeadersOrigin || urlOrigin($("url").value);
+          lastOriginCreds = saved.lastOriginCreds
+            ? new Map(saved.lastOriginCreds)
+            : extractCredentialMap($("headers").value);
           renderDebugParams(result.endpoints[idx]);
           if (saved.activeKey) activateNode(saved.activeKey);
         } else {
@@ -3132,6 +3137,75 @@
       function debugDraftKey(opId, envName = config.active_debug_env || "") {
         return `${envName}::${opId}`;
       }
+      function extractCredentialMap(raw) {
+        const map = new Map();
+        const s = String(raw || "").trim();
+        if (!s) return map;
+        try {
+          const parsed = JSON.parse(s);
+          if (parsed && !Array.isArray(parsed) && typeof parsed === "object") {
+            for (const [k, v] of Object.entries(parsed)) {
+              if (
+                isCredentialHeader(k) &&
+                v !== "" &&
+                v !== null &&
+                v !== undefined
+              ) {
+                map.set(k.trim().toLowerCase(), String(v));
+              }
+            }
+          }
+        } catch {}
+        return map;
+      }
+      function setHeadersOrigin(origin, headersRaw = $("headers").value) {
+        lastHeadersOrigin = origin || "";
+        lastOriginCreds = origin ? extractCredentialMap(headersRaw) : new Map();
+      }
+      function hasLeftoverOriginCreds(raw) {
+        if (!lastOriginCreds.size) return false;
+        const current = extractCredentialMap(raw);
+        for (const [k, v] of lastOriginCreds.entries()) {
+          if (current.get(k) === v) return true;
+        }
+        return false;
+      }
+      function saveDebugDraft(e, envName = config.active_debug_env || "") {
+        if (!e) return;
+        const defaults = buildEndpointDefaults(e);
+        const curMethod = $("method").value;
+        const curUrl = $("url").value;
+        const curUrlOrigin = urlOrigin(curUrl);
+        let curHeaders = $("headers").value;
+        if (
+          lastHeadersOrigin &&
+          curUrlOrigin &&
+          lastHeadersOrigin !== curUrlOrigin
+        ) {
+          curHeaders = stripCredentialHeadersFromJson(curHeaders).text;
+        }
+        const curBody = $("body").value;
+        const curResponse = $("response").textContent;
+        const key = debugDraftKey(e.operation.operationId, envName);
+        const modified =
+          curMethod !== defaults.method ||
+          curUrl !== defaults.url ||
+          curHeaders !== defaults.headers ||
+          curBody !== defaults.body ||
+          curResponse !== "尚未发送请求";
+        if (modified) {
+          debugDrafts.set(key, {
+            method: curMethod,
+            url: curUrl,
+            headers: curHeaders,
+            body: curBody,
+            response: curResponse,
+            origin: curUrlOrigin,
+          });
+        } else {
+          debugDrafts.delete(key);
+        }
+      }
       function syncHeadersOrigin(nextUrl, notify = false) {
         const nextOrigin = urlOrigin(nextUrl);
         if (
@@ -3152,7 +3226,7 @@
             }
           }
         }
-        if (nextOrigin) lastHeadersOrigin = nextOrigin;
+        if (nextOrigin) setHeadersOrigin(nextOrigin, $("headers").value);
       }
       function parseGlobalHeaders() {
         const env = activeDebugEnv();
@@ -3369,6 +3443,7 @@
               initialHeaders[headerKey(initialHeaders, p.name)] ?? "",
             );
             input.addEventListener("input", () => {
+              syncHeadersOrigin($("url").value, false);
               let headersObj = {};
               try {
                 const parsed = JSON.parse($("headers").value || "{}");
@@ -3381,6 +3456,8 @@
               } catch {}
               headersObj[headerKey(headersObj, p.name)] = input.value;
               $("headers").value = JSON.stringify(headersObj, null, 2);
+              const curOrigin = urlOrigin($("url").value);
+              if (curOrigin) setHeadersOrigin(curOrigin, $("headers").value);
             });
           }
           row.append(label, input);
@@ -3400,8 +3477,18 @@
           try {
             const parsed = JSON.parse($("headers").value || "{}");
             if (parsed && !Array.isArray(parsed) && typeof parsed === "object")
-              headersObj = parsed;
+              headersObj = { ...parsed };
           } catch {}
+          const curUrlOrigin = urlOrigin(url);
+          if (
+            lastHeadersOrigin &&
+            curUrlOrigin &&
+            lastHeadersOrigin !== curUrlOrigin
+          ) {
+            for (const k of Object.keys(headersObj)) {
+              if (isCredentialHeader(k)) delete headersObj[k];
+            }
+          }
         }
         const body = useCurrent ? $("body").value : defaults.body;
         const sq = (s) => "'" + String(s).replaceAll("'", "'\\''") + "'";
@@ -3424,30 +3511,7 @@
           const prevEndpoint = result.endpoints[activeEndpointIndex];
           const prevId = prevEndpoint.operation.operationId;
           if (!resetDraft && prevId !== nextId) {
-            const defaults = buildEndpointDefaults(prevEndpoint);
-            const curMethod = $("method").value;
-            const curUrl = $("url").value;
-            const curHeaders = $("headers").value;
-            const curBody = $("body").value;
-            const curResponse = $("response").textContent;
-            const modified =
-              curMethod !== defaults.method ||
-              curUrl !== defaults.url ||
-              curHeaders !== defaults.headers ||
-              curBody !== defaults.body ||
-              curResponse !== "尚未发送请求";
-            if (modified) {
-              debugDrafts.set(debugDraftKey(prevId), {
-                method: curMethod,
-                url: curUrl,
-                headers: curHeaders,
-                body: curBody,
-                response: curResponse,
-                origin: urlOrigin(curUrl),
-              });
-            } else {
-              debugDrafts.delete(debugDraftKey(prevId));
-            }
+            saveDebugDraft(prevEndpoint);
           }
         }
         activeEndpointIndex = i;
@@ -3545,7 +3609,7 @@
           $("body").value = nextDefaults.body;
           $("response").textContent = "尚未发送请求";
         }
-        lastHeadersOrigin = urlOrigin($("url").value);
+        setHeadersOrigin(urlOrigin($("url").value), $("headers").value);
         validateJsonField("headers", "headers-hint");
         validateJsonField("body", "body-hint");
         renderDebugParams(e);
@@ -4598,7 +4662,7 @@
           ) {
             const stripped = stripCredentialHeadersFromJson($("headers").value);
             $("headers").value = stripped.text;
-            lastHeadersOrigin = targetOrigin;
+            setHeadersOrigin(targetOrigin, stripped.text);
             validateJsonField("headers", "headers-hint");
             if (result?.endpoints[activeEndpointIndex])
               renderDebugParams(result.endpoints[activeEndpointIndex]);
@@ -4787,16 +4851,27 @@
           const envChanged = prevEnv !== (config.active_debug_env || "");
           if (e) {
             const after = buildEndpointDefaults(e);
-            const originChanged =
-              urlOrigin(before.url) !== urlOrigin(after.url);
-            if (envChanged || originChanged) {
+            const beforeDefaultOrigin = urlOrigin(before.url);
+            const afterDefaultOrigin = urlOrigin(after.url);
+            const defaultOriginChanged =
+              beforeDefaultOrigin !== afterDefaultOrigin;
+            if (envChanged || defaultOriginChanged) {
               $("url").value = after.url;
               $("headers").value = after.headers;
+              setHeadersOrigin(afterDefaultOrigin, after.headers);
             } else {
-              for (const key of ["url", "headers"])
-                if ($(key).value === before[key]) $(key).value = after[key];
+              if ($("url").value === before.url) $("url").value = after.url;
+              const finalUrlOrigin = urlOrigin($("url").value);
+              if (
+                $("headers").value === before.headers &&
+                finalUrlOrigin &&
+                afterDefaultOrigin &&
+                finalUrlOrigin === afterDefaultOrigin
+              ) {
+                $("headers").value = after.headers;
+                setHeadersOrigin(finalUrlOrigin, after.headers);
+              }
             }
-            lastHeadersOrigin = urlOrigin($("url").value);
             validateJsonField("headers", "headers-hint");
             renderDebugSettings(e);
             renderDebugParams(e);
@@ -5140,31 +5215,7 @@
         const e = result?.endpoints[activeEndpointIndex];
         const prevEnvName = config.active_debug_env || "";
         if (e) {
-          const prevDefaults = buildEndpointDefaults(e);
-          const curMethod = $("method").value;
-          const curUrl = $("url").value;
-          const curHeaders = $("headers").value;
-          const curBody = $("body").value;
-          const curResponse = $("response").textContent;
-          const modified =
-            curMethod !== prevDefaults.method ||
-            curUrl !== prevDefaults.url ||
-            curHeaders !== prevDefaults.headers ||
-            curBody !== prevDefaults.body ||
-            curResponse !== "尚未发送请求";
-          const prevKey = debugDraftKey(e.operation.operationId, prevEnvName);
-          if (modified) {
-            debugDrafts.set(prevKey, {
-              method: curMethod,
-              url: curUrl,
-              headers: curHeaders,
-              body: curBody,
-              response: curResponse,
-              origin: urlOrigin(curUrl),
-            });
-          } else {
-            debugDrafts.delete(prevKey);
-          }
+          saveDebugDraft(e, prevEnvName);
         }
         const name = $("debug-env-select").value;
         config.active_debug_env = name;
@@ -5191,7 +5242,7 @@
             $("body").value = nextDefaults.body;
             $("response").textContent = "尚未发送请求";
           }
-          lastHeadersOrigin = urlOrigin($("url").value);
+          setHeadersOrigin(urlOrigin($("url").value), $("headers").value);
           validateJsonField("headers", "headers-hint");
           validateJsonField("body", "body-hint");
           renderDebugParams(e);
@@ -5260,10 +5311,20 @@
       $("url").addEventListener("change", () =>
         syncHeadersOrigin($("url").value, true),
       );
+      $("url").addEventListener("blur", () =>
+        syncHeadersOrigin($("url").value, true),
+      );
       $("headers").addEventListener("input", () => {
         validateJsonField("headers", "headers-hint");
         const curOrigin = urlOrigin($("url").value);
-        if (curOrigin) lastHeadersOrigin = curOrigin;
+        if (!curOrigin) return;
+        if (
+          !lastHeadersOrigin ||
+          lastHeadersOrigin === curOrigin ||
+          !hasLeftoverOriginCreds($("headers").value)
+        ) {
+          setHeadersOrigin(curOrigin, $("headers").value);
+        }
       });
       $("body").addEventListener("input", () =>
         validateJsonField("body", "body-hint"),
@@ -5302,7 +5363,7 @@
         $("headers").value = item.headers;
         $("body").value = item.body;
         $("response").textContent = item.response;
-        lastHeadersOrigin = urlOrigin(item.url);
+        setHeadersOrigin(urlOrigin(item.url), item.headers);
         validateJsonField("headers", "headers-hint");
         validateJsonField("body", "body-hint");
         if (result?.endpoints[activeEndpointIndex])

@@ -3039,3 +3039,167 @@ test("切换调试环境重建请求头并清空旧凭据，按协议/主机/端
   assert.match(p.$("status").textContent, /协议、主机或端口已变更/);
   p.dom.window.close();
 });
+
+test("先改请求 URL 再保存环境认证头不向目标服务泄漏旧环境凭据", () => {
+  const p = panel({
+    op: "config",
+    projectRoot: "/project",
+    config: {
+      base_url: "http://localhost:8080",
+      global_headers: "",
+      debug_envs: [
+        {
+          name: "EnvA",
+          base_url: "https://svc-a.example:8443",
+          global_headers: "",
+        },
+      ],
+      active_debug_env: "EnvA",
+    },
+    tokenSet: true,
+  });
+  const exported = {
+    endpoints: [
+      {
+        method: "GET",
+        path: "/ping",
+        handler: "PingController.ping",
+        file: "PingController.java",
+        line: 1,
+        operation: {
+          operationId: "ping",
+          summary: "健康检查",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+      {
+        method: "GET",
+        path: "/other",
+        handler: "PingController.other",
+        file: "PingController.java",
+        line: 2,
+        operation: {
+          operationId: "other",
+          summary: "其他接口",
+          parameters: [],
+          responses: { 200: { description: "OK" } },
+        },
+      },
+    ],
+    document: { openapi: "3.0.3", paths: {}, components: { schemas: {} } },
+    warnings: [],
+    notices: [],
+  };
+  p.reply({ op: "scan", export: exported });
+  assert.equal(p.$("url").value, "https://svc-a.example:8443/ping");
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+
+  // 1. 维护者精确复现：手改下方请求 URL 到 B（保留 {}），再给 A 保存 Authorization
+  p.$("url").value = "https://svc-b.example:9443/ping";
+  p.$("url").dispatchEvent(new p.window.Event("change"));
+  p.$("global_headers").value = '{"Authorization":"Bearer secret-a"}';
+  p.$("save-debug").click();
+  const saveEnvReq = p.sent.at(-1);
+  assert.equal(saveEnvReq.updateModuleDefault, false);
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    debug_envs: saveEnvReq.debug_envs,
+    active_debug_env: "EnvA",
+  });
+  assert.equal(p.$("url").value, "https://svc-b.example:9443/ping");
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  p.$("send").click();
+  assert.equal(p.sent.at(-1).op, "debug");
+  assert.equal(p.sent.at(-1).url, "https://svc-b.example:9443/ping");
+  assert.deepEqual(p.sent.at(-1).headers, []);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 1b. 同理验证 save-debug-env（覆盖已有 EnvA）
+  p.$("reset-debug").click();
+  p.$("url").value = "https://svc-b.example:9443/ping";
+  p.$("headers").value = "{}";
+  p.$("debug-env-name").value = "EnvA";
+  p.$("global_headers").value = '{"Authorization":"Bearer secret-a-2"}';
+  p.$("save-debug-env").click();
+  const saveEnvBtnReq = p.sent.at(-1);
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    debug_envs: saveEnvBtnReq.debug_envs,
+    active_debug_env: "EnvA",
+  });
+  assert.equal(p.$("url").value, "https://svc-b.example:9443/ping");
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+
+  // 2. 模块默认模式：手改请求 URL 到 B，保存默认 Authorization，也不应灌入 B
+  p.$("debug-env-select").value = "";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  p.$("url").value = "https://svc-b.example:9443/ping";
+  p.$("url").dispatchEvent(new p.window.Event("change"));
+  p.$("global_headers").value = '{"Authorization":"Bearer local-secret"}';
+  p.$("save-debug").click();
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: '{"Authorization":"Bearer local-secret"}',
+  });
+  assert.deepEqual(JSON.parse(p.$("headers").value), {});
+  p.$("send").click();
+  assert.deepEqual(p.sent.at(-1).headers, []);
+  p.reply({ op: "response", response: { status: 200, body: "ok" } });
+
+  // 3. 同源自定义查询参数：保存 EnvA 的默认认证头仍可正常同步更新
+  p.$("debug-env-select").value = "EnvA";
+  p.$("debug-env-select").dispatchEvent(new p.window.Event("change"));
+  p.$("reset-debug").click();
+  p.$("url").value = "https://svc-a.example:8443/ping?v=2";
+  p.$("url").dispatchEvent(new p.window.Event("change"));
+  p.$("global_headers").value = '{"Authorization":"Bearer secret-a-same"}';
+  p.$("save-debug").click();
+  const sameOriginSave = p.sent.at(-1);
+  p.reply({
+    op: "debug-saved",
+    module_urls: {},
+    global_headers: "",
+    debug_envs: sameOriginSave.debug_envs,
+    active_debug_env: "EnvA",
+  });
+  assert.equal(p.$("url").value, "https://svc-a.example:8443/ping?v=2");
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer secret-a-same",
+  );
+
+  // 4. 反洗白测试：未触发 change 改 URL 到 B 后编辑无关头 X-Trace，仍不得放行旧 Authorization
+  p.$("url").value = "https://svc-b.example:9443/ping";
+  p.$("headers").value = JSON.stringify({
+    Authorization: "Bearer secret-a-same",
+    "X-Trace": "1",
+  });
+  p.$("headers").dispatchEvent(new p.window.Event("input"));
+  const sentBefore = p.sent.length;
+  p.$("send").click();
+  assert.equal(p.sent.length, sentBefore);
+  assert.deepEqual(JSON.parse(p.$("headers").value), { "X-Trace": "1" });
+
+  // 5. 未触发 change 改 URL 到 B 时，copy-curl 与切换接口保存草稿均剥离旧凭据
+  p.$("reset-debug").click();
+  assert.equal(
+    JSON.parse(p.$("headers").value).Authorization,
+    "Bearer secret-a-same",
+  );
+  p.$("url").value = "https://svc-b.example:9443/ping";
+  p.$("copy-curl").click();
+  assert.doesNotMatch(p.sent.at(-1).text, /secret-a-same/);
+  p.reply({ op: "notice", message: "已复制" });
+
+  p.$("list").querySelector('[data-endpoint="1"] .endpoint-title').click();
+  p.$("list").querySelector('[data-endpoint="0"] .endpoint-title').click();
+  // 跨源草稿不会在 EnvA（默认源 svc-a）中恢复，避免将 B 的草稿或凭据串回 A
+  assert.equal(p.$("url").value, "https://svc-a.example:8443/ping");
+  p.dom.window.close();
+});

@@ -1,6 +1,6 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.28"
+version = "0.1.29"
 description = """
 从 Java / Kotlin 源码静态生成 OpenAPI 3.0.3 文档，在 OpenIDEA 常驻侧栏中预览嵌套请求/响应模型、调试 HTTP 接口，并一键同步到 Apifox（支持公网与私有化部署）。
 
@@ -24,12 +24,15 @@ authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
 change-notes = """
-### 0.1.28 (2026-12-27)
+### 0.1.29 (2026-12-27)
 
 #### 安全与缺陷修复
-- **隔离调试环境与跨源认证请求头**：切换调试环境（含空默认请求头环境及切回「模块默认设置」）时按目标环境严格重建请求头并清空旧环境凭据；独立隔离命名环境与模块默认设置，避免保存/删除环境污染 `global_headers`；按 `(scheme, host, port)` 源隔离调试草稿与凭据请求头（前后端双重校验：切换协议、主机或端口时自动剥离 `Authorization`/`Cookie`/`API-Key`/`Token` 等凭据头，并在未触发变更事件直接发送时阻断请求；命令面板调试同样按同源判断）。
+- **彻底闭环调试环境与跨源认证请求头隔离**（响应社区 PR #1142 复审）：
+  - 在 `debug-saved` 保存回调中改为比较「实际请求 URL 源」与「新默认 URL 源」：若用户已将请求 URL 改到不同服务 B，保存环境 A（或模块默认 A）的新认证头时不再把 A 的凭据写入 B 的实际请求头，也不再篡改 `lastHeadersOrigin`。
+  - 跟踪当前源关联的凭据快照 `lastOriginCreds`：未触发 `change` 修改 URL 后编辑无关请求头不会洗白旧凭据；`url` 补充 `blur` 同步剥离；`copy-curl`、快捷 header 参数填充以及切换接口/环境保存 `debugDrafts` 均执行同源剥离。
+  - （含 `0.1.28` 修复）切换调试环境（含空默认请求头环境及切回「模块默认设置」）严格重建请求头；命名环境保存/删除携带 `updateModuleDefault: false`；前后端 `debug_request` 与命令面板 `debug` 均按 `(scheme, host, port)` 源隔离凭据。
 
-#### 相对 0.1.26 的主要功能与优化（含 0.1.27）
+#### 相对 0.1.26 的主要功能与优化（含 0.1.27 / 0.1.28）
 - **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹，自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关，支持跨 Controller 勾选批量上传、仅上传变更或导出 YAML / `.http`。
 - **在线分支与目录选择 + 上传前明细预览**：在高级同步选项中新增「获取目录与分支」，同步确认弹窗补充即将同步的接口清单预览。
 - **多格式导出与快捷复制**：新增 `.http` 请求文件、Markdown 文档与 TypeScript 类型定义（`.d.ts`）的导出与单接口快捷复制。
