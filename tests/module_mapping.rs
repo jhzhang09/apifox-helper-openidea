@@ -94,7 +94,10 @@ fn module_list_request_matches_official_protocol_and_validates_project_id() {
     );
     assert!(r.headers.contains(&(
         "Authorization".into(),
-        "Bearer {{secret:apifox_private_token}}".into()
+        format!(
+            "Bearer {{{{secret:{}}}}}",
+            apifox::private_token_secret_name("https://internal.example:8443/gateway")
+        )
     )));
 
     for invalid in ["", "abc", "42x"] {

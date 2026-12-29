@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.1.33 — 2026-12-29
+
+### 安全与兼容性变更
+
+- **按规范化私服根地址隔离私有化密钥（升级至 OpenIDEA 插件 API `1.26` 密钥组）**（响应社区注册表 PR #1142 第 6 轮审核）：
+  - 将 `engines.openidea` 升级至 `^1.26`（OpenIDEA `0.1.63+`），移除可被 IDE 设置单独覆盖的共享私有化密钥 `[[contributes.secrets]] apifox_private_token`，改用 `[[contributes.secretGroups]] name = "apifox_private_token"` 为每个规范化私服 HTTPS 根地址生成独立条目（`apifox_private_token/<host>-<sha256前16字节>`）。
+  - 彻底消除在 IDE 设置中直接替换共享密钥导致新令牌误发给旧私服的风险；多个私服项目可同时保存各自令牌互不覆盖，升级后需在各私服项目侧栏重新保存一次令牌。
+
 ## 0.1.32 — 2026-12-27
 
 ### 安全与缺陷修复

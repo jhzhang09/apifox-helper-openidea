@@ -146,6 +146,7 @@ struct State {
     provider_diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     secrets: BTreeMap<String, String>,
     declared_secrets: BTreeSet<String>,
+    declared_secret_groups: BTreeSet<String>,
     commands: BTreeMap<String, Rc<CommandHandler>>,
     command_depth: usize,
     owned_commands: BTreeSet<String>,
@@ -706,6 +707,10 @@ impl MockHost {
     /// Declares a secret the plugin is allowed to store (the mock has no manifest).
     pub fn declare_secret(&self, name: &str) {
         self.state.borrow_mut().declared_secrets.insert(name.into());
+    }
+    /// Declares a secret group (`[[contributes.secretGroups]]`) in the mock host.
+    pub fn declare_secret_group(&self, group: &str) {
+        self.state.borrow_mut().declared_secret_groups.insert(group.into());
     }
     /// The plugin's read-only output buffers.
     pub fn output(&self) -> BTreeMap<String, String> {
@@ -2131,10 +2136,27 @@ pub mod current {
         Ok(())
     }
 
+    fn valid_secret_item_id(id: &str) -> bool {
+        let mut bytes = id.bytes();
+        let ok_first = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        ok_first
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    }
+    fn secret_name_allowed(s: &State, name: &str) -> bool {
+        s.declared_secrets.contains(name)
+            || name.split_once('/').is_some_and(|(group, entry)| {
+                s.declared_secret_groups.contains(group) && valid_secret_item_id(entry)
+            })
+    }
     pub fn secret_set(name: &str, value: &str) -> Result<(), Error> {
         with(|s| {
             require(s, "secrets")?;
-            if !s.declared_secrets.contains(name) {
+            if !secret_name_allowed(s, name) {
                 return Err(Error::NotFound(name.into()));
             }
             s.secrets.insert(name.into(), value.into());
@@ -2144,7 +2166,7 @@ pub mod current {
     pub fn secret_delete(name: &str) -> Result<(), Error> {
         with(|s| {
             require(s, "secrets")?;
-            if !s.declared_secrets.contains(name) {
+            if !secret_name_allowed(s, name) {
                 return Err(Error::NotFound(name.into()));
             }
             s.secrets.remove(name);

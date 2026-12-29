@@ -1772,6 +1772,7 @@ test("侧栏直接保存与清除访问令牌，不污染配置脏状态与项�
   assert.deepEqual(p.sent.at(-1), {
     op: "delete-token",
     target: "private",
+    private_api_url: "https://apifox.internal",
   });
   p.reply({
     op: "token-updated",
@@ -3598,7 +3599,7 @@ test("空 URL 往返与失焦前破坏 JSON 均不重绑旧凭据，私有化令
   assert.match(p.$("status").textContent, /已自动清空旧自定义\/凭据请求头/);
   p.dom.window.close();
 
-  // 2. 私有化令牌绑定到私服 A，打开私服 B 项目首次展开项目选择器不得自动发送 list-projects
+  // 2. 私有化令牌按服务器隔离：私服 B 未确认保存令牌、或从私服 A 切到私服 B 地址时，展开项目选择器均不得自动发送 list-projects
   const pb = panel({
     op: "config",
     projectRoot: "/project-b",
@@ -3607,18 +3608,52 @@ test("空 URL 往返与失焦前破坏 JSON 均不重绑旧凭据，私有化令
       project_id: "100",
     },
     tokenSet: false,
+    privateTokenSet: false,
+    privateTokenServer: "https://priv-b.example",
+  });
+  pb.$("settings-toggle").click();
+  const beforeOpenB = pb.sent.length;
+  pb.$("project-trigger").click();
+  assert.equal(
+    pb.sent.slice(beforeOpenB).some((m) => m.op === "list-projects"),
+    false,
+  );
+  assert.match(pb.$("project-list-status").textContent, /priv-b\.example/);
+  assert.match(
+    pb.$("token").textContent,
+    /未为 https:\/\/priv-b\.example 保存/,
+  );
+  pb.dom.window.close();
+
+  const pa = panel({
+    op: "config",
+    projectRoot: "/project-a",
+    config: {
+      private_api_url: "https://priv-a.example",
+      project_id: "100",
+    },
+    tokenSet: false,
     privateTokenSet: true,
     privateTokenServer: "https://priv-a.example",
   });
-  pb.$("settings-toggle").click();
-  const beforeOpen = pb.sent.length;
-  pb.$("project-trigger").click();
+  pa.$("settings-toggle").click();
+  assert.match(
+    pa.$("token").textContent,
+    /已为 https:\/\/priv-a\.example 保存/,
+  );
+  pa.$("private_api_url").value = "https://priv-b.example";
+  pa.$("private_api_url").dispatchEvent(new pa.window.Event("input"));
+  const beforeOpenA = pa.sent.length;
+  pa.$("project-trigger").click();
   assert.equal(
-    pb.sent.slice(beforeOpen).some((m) => m.op === "list-projects"),
+    pa.sent.slice(beforeOpenA).some((m) => m.op === "list-projects"),
     false,
   );
-  assert.match(pb.$("project-list-status").textContent, /不一致/);
-  assert.match(pb.$("token").textContent, /priv-a\.example/);
-  assert.match(pb.$("token").textContent, /priv-b\.example/);
-  pb.dom.window.close();
+  assert.equal(pa.$("clear-token").classList.contains("hidden"), true);
+  assert.match(pa.$("project-list-status").textContent, /priv-b\.example/);
+  assert.match(
+    pa.$("token").textContent,
+    /未为 https:\/\/priv-b\.example 保存/,
+  );
+  pa.dom.window.close();
 });

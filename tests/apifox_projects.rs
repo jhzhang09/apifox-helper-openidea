@@ -67,10 +67,43 @@ fn private_server_routes_all_requests_with_separate_credentials() {
             request.url,
             format!("https://internal.example:8443/gateway{path}")
         );
+        let expected_secret =
+            apifox::private_token_secret_name("https://internal.example:8443/gateway");
         assert!(request.headers.contains(&(
             "Authorization".into(),
-            "Bearer {{secret:apifox_private_token}}".into()
+            format!("Bearer {{{{secret:{expected_secret}}}}}")
         )));
+    }
+    let s1 = apifox::private_token_secret_name("https://internal.example:8443/gateway");
+    let s2 = apifox::private_token_secret_name("https://internal.example:9443/gateway");
+    let s3 = apifox::private_token_secret_name("https://internal.example:8443/other");
+    assert_ne!(s1, s2);
+    assert_ne!(s1, s3);
+    assert_ne!(s2, s3);
+    for full in [
+        &s1,
+        &s2,
+        &s3,
+        &apifox::private_token_secret_name(
+            "https://very-long-internal-subdomain-name.example.company.internal:8443/proxy/api",
+        ),
+    ] {
+        let (group, entry) = full.split_once('/').unwrap();
+        assert_eq!(group, apifox::PRIVATE_TOKEN_GROUP);
+        assert!(!entry.is_empty() && entry.len() <= 64, "{entry}");
+        assert!(
+            entry
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "{entry}"
+        );
+        assert!(
+            entry.bytes().all(|b| b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'-' | b'_' | b'.')),
+            "{entry}"
+        );
     }
     for invalid in [
         "http://internal",
@@ -241,7 +274,7 @@ fn view_returns_picker_data_without_saving_and_project_names_roundtrip() {
 fn view_saves_and_deletes_tokens_without_exposing_or_persisting_plaintext() {
     let h = MockHost::install().with_capabilities(&["storage", "project.read", "secrets"]);
     h.declare_secret("apifox_token");
-    h.declare_secret("apifox_private_token");
+    h.declare_secret_group("apifox_private_token");
     let mut p = ApifoxHelper;
 
     // 1. 保存公网令牌（含首尾空白自动 trim）
@@ -302,6 +335,7 @@ fn view_saves_and_deletes_tokens_without_exposing_or_persisting_plaintext() {
             json!({
                 "op": "delete-token",
                 "target": "public",
+                "private_api_url": "https://apifox.internal",
                 "projectRoot": "/project",
                 "clientId": "c1",
                 "requestId": 3
@@ -317,6 +351,9 @@ fn view_saves_and_deletes_tokens_without_exposing_or_persisting_plaintext() {
     assert_eq!(msg["privateTokenSet"], true);
     assert_eq!(msg["privateTokenServer"], "https://apifox.internal");
     assert!(!host::secret_is_set("apifox_token"));
+    assert!(host::secret_is_set(&apifox::private_token_secret_name(
+        "https://apifox.internal"
+    )));
 
     // 4. 非法输入校验
     for invalid in [
@@ -354,11 +391,8 @@ fn view_saves_and_deletes_tokens_without_exposing_or_persisting_plaintext() {
 }
 
 #[test]
-fn private_token_is_bound_to_server_and_blocked_across_instances() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+fn private_tokens_are_isolated_per_server_via_secret_group() {
+    use std::sync::{Arc, Mutex};
 
     let h = MockHost::install().with_capabilities(&[
         "storage",
@@ -366,27 +400,37 @@ fn private_token_is_bound_to_server_and_blocked_across_instances() {
         "secrets",
         "net:priv-a.example",
         "net:priv-b.example",
+        "net:priv-c.example",
     ]);
     h.declare_secret("apifox_token");
-    h.declare_secret("apifox_private_token");
-    let fetch_count = Arc::new(AtomicUsize::new(0));
-    let count_clone = fetch_count.clone();
+    h.declare_secret_group("apifox_private_token");
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let seen_clone = seen.clone();
     h.on_fetch(move |req| {
-        assert!(
-            !req.url.contains("priv-b.example"),
-            "私服 B 不应收到任何网络请求: {}",
-            req.url
-        );
-        count_clone.fetch_add(1, Ordering::SeqCst);
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone());
+        seen_clone.lock().unwrap().push((req.url.clone(), auth));
+        let body = if req.url.contains("import-openapi") {
+            br#"{"data":{"counters":{"endpointCreated":1,"endpointUpdated":0,"endpointIgnored":0,"schemaCreated":0,"schemaUpdated":0}}}"#.to_vec()
+        } else {
+            br#"{"data":[]}"#.to_vec()
+        };
         Ok(HttpResponse {
             status: 200,
-            body: br#"{"data":[]}"#.to_vec(),
+            body,
             ..Default::default()
         })
     });
     let mut p = ApifoxHelper;
 
-    // 1. 为私服 A 保存令牌
+    let key_a = apifox::private_token_secret_name("https://priv-a.example");
+    let key_b = apifox::private_token_secret_name("https://priv-b.example");
+    assert_ne!(key_a, key_b);
+
+    // 1. 在私服 A 的侧栏保存 tok-a
     p.handle(
         "apifox",
         ViewEvent::Message(
@@ -406,17 +450,20 @@ fn private_token_is_bound_to_server_and_blocked_across_instances() {
     .unwrap();
     let msg: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
     assert_eq!(msg["op"], "token-updated");
+    assert_eq!(msg["privateTokenSet"], true);
     assert_eq!(msg["privateTokenServer"], "https://priv-a.example");
-    assert_eq!(
-        apifox::bound_private_token_server().as_deref(),
-        Some("https://priv-a.example")
-    );
+    assert!(host::secret_is_set(&key_a));
+    assert!(!host::secret_is_set(&key_b));
 
-    // 2. 向私服 B 发起 list-projects / list-modules / list-targets / upload 均在发包前被拦截
+    // 2. 模拟在 IDE 设置里直接写入私服 B 的密钥以及遗留的共享密钥 apifox_private_token
+    h.set_secret(&key_b, "tok-b");
+    h.set_secret("apifox_private_token", "tok-legacy-b");
+
+    // 3. 访问私服 A（含大小写与尾斜杠归一化）：必须严格携带 tok-a，绝不收到 tok-b 或 tok-legacy-b
     for req in [
-        json!({"op":"list-projects","private_api_url":"https://priv-b.example","projectRoot":"/project"}),
-        json!({"op":"list-modules","private_api_url":"https://priv-b.example","project_id":"100","projectRoot":"/project"}),
-        json!({"op":"list-targets","private_api_url":"https://priv-b.example","project_id":"100","projectRoot":"/project"}),
+        json!({"op":"list-projects","private_api_url":"https://PRIV-A.EXAMPLE/","projectRoot":"/project"}),
+        json!({"op":"list-modules","private_api_url":"https://priv-a.example","project_id":"100","projectRoot":"/project"}),
+        json!({"op":"list-targets","private_api_url":"https://priv-a.example","project_id":"100","projectRoot":"/project"}),
     ] {
         p.handle(
             "apifox",
@@ -424,58 +471,30 @@ fn private_token_is_bound_to_server_and_blocked_across_instances() {
             &h.invocation(),
         )
         .unwrap();
-        let err: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
-        assert_eq!(err["op"], "error", "{err}");
-        assert!(err["message"].as_str().unwrap().contains("不一致"), "{err}");
-        assert_eq!(
-            fetch_count.load(Ordering::SeqCst),
-            0,
-            "私服 B 不应收到任何网络请求"
-        );
+        let reply: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+        assert_ne!(reply["op"], "error", "{reply}");
     }
-    let cfg_b = Config {
-        private_api_url: "https://priv-b.example".into(),
+    let cfg_a = Config {
+        private_api_url: "https://PRIV-A.EXAMPLE/".into(),
         project_id: "100".into(),
         ..Config::default()
     };
-    let upload_err = apifox::upload(
-        &cfg_b,
+    apifox::upload(
+        &cfg_a,
         &json!({"openapi":"3.0.3","info":{"title":"t","version":"1"},"paths":{}}),
     )
-    .unwrap_err();
-    assert!(upload_err.to_string().contains("不一致"), "{upload_err}");
-    assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
-
-    // 3. 大小写和尾部斜杠归一化后仍允许访问私服 A
-    p.handle(
-        "apifox",
-        ViewEvent::Message(
-            json!({"op":"list-projects","private_api_url":"https://PRIV-A.EXAMPLE/","projectRoot":"/project"})
-                .to_string(),
-        ),
-        &h.invocation(),
-    )
     .unwrap();
-    let ok: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
-    assert_eq!(ok["op"], "projects", "{ok}");
-    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+    {
+        let mut log = seen.lock().unwrap();
+        assert!(!log.is_empty());
+        for (url, auth) in log.iter() {
+            assert!(url.starts_with("https://priv-a.example/"), "{url}");
+            assert_eq!(auth.as_deref(), Some("Bearer tok-a"), "{url}");
+        }
+        log.clear();
+    }
 
-    // 4. 删除私有化令牌同时清除绑定地址
-    p.handle(
-        "apifox",
-        ViewEvent::Message(
-            json!({"op":"delete-token","target":"private","projectRoot":"/project"}).to_string(),
-        ),
-        &h.invocation(),
-    )
-    .unwrap();
-    let del: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
-    assert_eq!(del["privateTokenSet"], false);
-    assert_eq!(del["privateTokenServer"], "");
-    assert_eq!(apifox::bound_private_token_server(), None);
-
-    // 5. 升级遗留的未绑定私有化令牌在未重新绑定前阻止发包
-    h.set_secret("apifox_private_token", "legacy-tok");
+    // 4. 访问私服 B：携带 tok-b
     p.handle(
         "apifox",
         ViewEvent::Message(
@@ -485,34 +504,100 @@ fn private_token_is_bound_to_server_and_blocked_across_instances() {
         &h.invocation(),
     )
     .unwrap();
-    let unbound: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
-    assert_eq!(unbound["op"], "error", "{unbound}");
-    assert!(
-        unbound["message"].as_str().unwrap().contains("尚未绑定"),
-        "{unbound}"
-    );
-    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+    let ok_b: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(ok_b["op"], "projects", "{ok_b}");
+    {
+        let mut log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].1.as_deref(), Some("Bearer tok-b"));
+        log.clear();
+    }
 
-    // 6. 空地址或公网地址保存私有化令牌应拒绝且不写入密钥
-    host::secret_delete("apifox_private_token").unwrap();
-    for bad_url in ["", "https://api.apifox.com"] {
+    // 5. 未配置的私服 C、不同端口、不同路径前缀均零发包阻断
+    for other in [
+        "https://priv-c.example",
+        "https://priv-a.example:8443",
+        "https://priv-a.example/sub",
+    ] {
         p.handle(
             "apifox",
             ViewEvent::Message(
-                json!({
-                    "op": "save-token",
-                    "target": "private",
-                    "private_api_url": bad_url,
-                    "value": "should-not-save",
-                    "projectRoot": "/project"
-                })
-                .to_string(),
+                json!({"op":"list-projects","private_api_url":other,"projectRoot":"/project"})
+                    .to_string(),
             ),
             &h.invocation(),
         )
         .unwrap();
         let err: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
-        assert_eq!(err["op"], "error", "{err}");
-        assert!(!host::secret_is_set("apifox_private_token"));
+        assert_eq!(err["op"], "error", "{other}: {err}");
+        let cfg_other = Config {
+            private_api_url: other.into(),
+            project_id: "100".into(),
+            ..Config::default()
+        };
+        assert!(
+            apifox::upload(
+                &cfg_other,
+                &json!({"openapi":"3.0.3","info":{"title":"t","version":"1"},"paths":{}})
+            )
+            .is_err()
+        );
+        assert!(seen.lock().unwrap().is_empty(), "{other} 不应发出网络请求");
+    }
+
+    // 6. 删除私服 A 的令牌不影响私服 B
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({
+                "op": "delete-token",
+                "target": "private",
+                "private_api_url": "https://priv-a.example",
+                "projectRoot": "/project"
+            })
+            .to_string(),
+        ),
+        &h.invocation(),
+    )
+    .unwrap();
+    let del: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(del["privateTokenSet"], false);
+    assert_eq!(del["privateTokenServer"], "https://priv-a.example");
+    assert!(!host::secret_is_set(&key_a));
+    assert!(host::secret_is_set(&key_b));
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({"op":"list-projects","private_api_url":"https://priv-a.example","projectRoot":"/project"})
+                .to_string(),
+        ),
+        &h.invocation(),
+    )
+    .unwrap();
+    let err_a: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(err_a["op"], "error", "{err_a}");
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 7. 空地址或公网地址保存/删除私有化令牌应拒绝
+    for bad_url in ["", "https://api.apifox.com"] {
+        for op in ["save-token", "delete-token"] {
+            p.handle(
+                "apifox",
+                ViewEvent::Message(
+                    json!({
+                        "op": op,
+                        "target": "private",
+                        "private_api_url": bad_url,
+                        "value": "should-not-save",
+                        "projectRoot": "/project"
+                    })
+                    .to_string(),
+                ),
+                &h.invocation(),
+            )
+            .unwrap();
+            let err: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+            assert_eq!(err["op"], "error", "{op} {bad_url}: {err}");
+        }
     }
 }

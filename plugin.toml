@@ -1,6 +1,6 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.32"
+version = "0.1.33"
 description = """
 从 Java / Kotlin 源码静态生成 OpenAPI 3.0.3 文档，在 OpenIDEA 常驻侧栏中预览嵌套请求/响应模型、调试 HTTP 接口，并一键同步到 Apifox（支持公网与私有化部署）。
 
@@ -17,22 +17,22 @@ description = """
 2. 如需同步到 Apifox，在侧栏 **Apifox 设置** 中配置公网或私有化 API 访问令牌（由系统密钥库保存），选择目标项目（高级选项可在线拉取分支与目录）后右键接口/分组或开启多选上传。
 
 ### 兼容性与说明
-- 支持 OpenIDEA `0.1.46+`（插件 API `1.9+`），运行于 WebAssembly 沙箱，本地项目配置与扫描快照相互隔离。
+- 支持 OpenIDEA `0.1.63+`（插件 API `1.26+`），运行于 WebAssembly 沙箱，本地项目配置、扫描快照与各私有化实例令牌相互隔离。
 - 独立开发的社区插件，与 Apifox、OpenIDEA 官方无隶属关系；详细配置、权限说明与兼容边界见 [项目主页](https://github.com/jhzhang09/apifox-helper-openidea)。
 """
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
 change-notes = """
-### 0.1.32 (2026-12-27)
+### 0.1.33 (2026-12-29)
 
-#### 安全与缺陷修复
-- **独立跟踪凭据授权源并 fail-closed 拦截跨源重绑**（响应社区 PR #1142 第 5 轮审核）：
-  - 调试草稿独立保存与校验 `headersOrigin`；在清空「请求 URL」后切换接口再切回并改填其他地址、或编辑期间破坏请求头 JSON 后变更 URL 再补回发送等顺序下，遇到来源缺失、目标变更或无法解析时自动清除旧凭据或阻止发送，防止旧认证头被重新绑定到新源。
-- **私有化访问令牌绑定服务器根地址**（响应社区 PR #1142 第 5 轮审核）：
-  - 保存 `apifox_private_token` 时在插件级存储记录对应的规范化 HTTPS 私服根地址（`private-token-server`）；查询项目、模块、分支、目录与上传前均校验绑定关系，跨实例或未绑定时阻止发包并提示重新保存，侧栏展开项目选择器也不再自动向其他私服发请求。
+#### 安全与兼容性变更
+- **按规范化私服根地址隔离私有化密钥（升级至 OpenIDEA 插件 API `1.26` 密钥组）**（响应社区 PR #1142 第 6 轮审核）：
+  - 将 `engines.openidea` 升级至 `^1.26`（OpenIDEA `0.1.63+`），移除可被 IDE 设置单独覆盖的共享密钥 `[[contributes.secrets]] apifox_private_token`，改用 `[[contributes.secretGroups]] apifox_private_token` 为每个规范化私服 HTTPS 根地址（协议、主机、端口及代理路径前缀）生成独立密钥条目。
+  - 支持同时为多个私有化实例分别保存令牌，彻底杜绝通过 IDE 设置更换密钥时把新实例令牌误发给旧实例；`v0.1.32` 及更早版本已保存的共享私服令牌不会自动沿用，升级后请在对应项目侧栏重新保存一次。
+  - 保留 `0.1.27`–`0.1.32` 全部功能与调试请求头跨源隔离防护。
 
-#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.31）
+#### 相对 0.1.26 的主要功能与优化（含 0.1.27–0.1.32）
 - **变更识别与按需多选同步**：按 `operationId` 记录成功上传后的 OpenAPI 指纹，自动标记 `新` / `改` 徽章；树工具栏新增默认关闭的「多选」开关，支持跨 Controller 勾选批量上传、仅上传变更或导出 YAML / `.http`。
 - **在线分支与目录选择 + 上传前明细预览**：在高级同步选项中新增「获取目录与分支」，同步确认弹窗补充即将同步的接口清单预览。
 - **多格式导出与快捷复制**：新增 `.http` 请求文件、Markdown 文档与 TypeScript 类型定义（`.d.ts`）的导出与单接口快捷复制。
@@ -43,7 +43,7 @@ change-notes = """
 """
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
-engines.openidea = "^1.9"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-command:*", "on-view:apifox"]
 
@@ -67,10 +67,10 @@ name = "apifox_token"
 label = "Apifox Access Token"
 description = "Apifox 账号设置中的 API 访问令牌，由系统密钥库保存，用于 api.apifox.com 的项目查询和同步请求。"
 
-[[contributes.secrets]]
+[[contributes.secretGroups]]
 name = "apifox_private_token"
-label = "Apifox Private Access Token"
-description = "仅用于手动配置的私有化 API 服务器；切换到其他私有化实例时请更换对应令牌。"
+label = "Apifox Private Access Tokens"
+description = "按规范化私有化 API 根地址隔离保存的访问令牌，每个私有化实例独立存储于系统密钥库；在侧栏「Apifox 设置」填写私服地址后保存，也可在此按实例逐个移除。"
 
 [[contributes.views]]
 id = "apifox"

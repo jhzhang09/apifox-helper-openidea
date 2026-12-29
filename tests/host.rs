@@ -231,9 +231,15 @@ fn manifest_has_matching_commands_views_and_secret() {
         manifest["contributes"]["views"][0]["id"].as_str(),
         Some("apifox")
     );
+    assert_eq!(manifest["engines"]["openidea"].as_str(), Some("^1.26"));
+    let secrets = manifest["contributes"]["secrets"].as_array().unwrap();
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0]["name"].as_str(), Some("apifox_token"));
+    let secret_groups = manifest["contributes"]["secretGroups"].as_array().unwrap();
+    assert_eq!(secret_groups.len(), 1);
     assert_eq!(
-        manifest["contributes"]["secrets"][0]["name"].as_str(),
-        Some("apifox_token")
+        secret_groups[0]["name"].as_str(),
+        Some("apifox_private_token")
     );
     let _ = host::storage::keys;
 }

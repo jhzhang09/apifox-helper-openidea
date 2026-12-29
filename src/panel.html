@@ -3764,53 +3764,55 @@
           return "";
         }
       }
-      function privateTokenMatchesServer() {
-        const current = normalizedPrivateServerUrl($("private_api_url").value);
-        const bound = normalizedPrivateServerUrl(
+      function isPrivateTokenKnownSet() {
+        const cur = normalizedPrivateServerUrl($("private_api_url").value);
+        const known = normalizedPrivateServerUrl(
           tokenFlags.privateTokenServer || "",
         );
-        return Boolean(current) && Boolean(bound) && current === bound;
+        return Boolean(
+          tokenFlags.privateTokenSet && cur && known && cur === known,
+        );
       }
-      function privateTokenMismatchMessage() {
-        if (activeTokenTarget() !== "private" || !tokenFlags.privateTokenSet)
-          return "";
-        if (privateTokenMatchesServer()) return "";
-        const bound = normalizedPrivateServerUrl(
-          tokenFlags.privateTokenServer || "",
-        );
-        const current = normalizedPrivateServerUrl($("private_api_url").value);
-        if (bound) {
-          return current
-            ? `当前私有化令牌绑定于 ${bound}，与当前服务器 ${current} 不一致；已阻止自动请求，请为当前服务器重新保存私有化令牌。`
-            : `当前私有化令牌绑定于 ${bound}，请先填写有效的 HTTPS 私有化 API 根地址后重新保存私有化令牌。`;
+      function privateTokenAutoQueryBlockMessage() {
+        if (activeTokenTarget() !== "private") return "";
+        const cur = normalizedPrivateServerUrl($("private_api_url").value);
+        if (!cur) return "请先填写有效的 HTTPS 私有化 API 根地址。";
+        if (!isPrivateTokenKnownSet()) {
+          return `尚未确认 ${cur} 已保存私有化访问令牌；请先保存该服务器的令牌，或点击「刷新」重试。`;
         }
-        return "当前私有化令牌尚未绑定此私有化服务器地址；为防止跨实例误发令牌，已阻止自动请求，请在此重新保存私有化令牌。";
+        return "";
       }
       function tokenHint() {
         const privateMode = activeTokenTarget() === "private";
-        const label = privateMode
-          ? "Apifox Private Access Token"
-          : "Apifox Access Token";
-        const isSet = Boolean(
-          privateMode ? tokenFlags.privateTokenSet : tokenFlags.tokenSet,
-        );
-        const mismatch = privateTokenMismatchMessage();
         $("token-label").textContent = privateMode ? "私有化令牌" : "访问令牌";
-        $("token-input").placeholder = isSet
-          ? mismatch
-            ? "输入当前私有化服务器的新令牌并保存"
-            : "已设置，输入新令牌可覆盖"
-          : privateMode
-            ? "粘贴私有化 Apifox 访问令牌"
+        if (!privateMode) {
+          const isSet = Boolean(tokenFlags.tokenSet);
+          $("token-input").placeholder = isSet
+            ? "已设置，输入新令牌可覆盖"
             : "粘贴 Apifox API 访问令牌";
-        $("clear-token").classList.toggle("hidden", !isSet);
-        $("token").textContent = mismatch
-          ? mismatch
-          : isSet
-            ? label + " 已保存在系统密钥库。"
-            : "未设置 " +
-              label +
-              "。可在此直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置（需允许 secrets 权限）。";
+          $("clear-token").classList.toggle("hidden", !isSet);
+          $("token").textContent = isSet
+            ? "Apifox Access Token 已保存在系统密钥库。"
+            : "未设置 Apifox Access Token。可在此直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置（需允许 secrets 权限）。";
+          return;
+        }
+        const cur = normalizedPrivateServerUrl($("private_api_url").value);
+        if (!cur) {
+          $("token-input").placeholder =
+            "请先填写有效的 HTTPS 私有化 API 根地址";
+          $("clear-token").classList.add("hidden");
+          $("token").textContent =
+            "请先填写有效的 HTTPS 私有化 API 根地址（不能是 api.apifox.com），再保存私有化访问令牌。";
+          return;
+        }
+        const knownSet = isPrivateTokenKnownSet();
+        $("token-input").placeholder = knownSet
+          ? "已设置，输入新令牌可覆盖当前服务器"
+          : "粘贴当前私有化 Apifox 访问令牌";
+        $("clear-token").classList.toggle("hidden", !knownSet);
+        $("token").textContent = knownSet
+          ? `已为 ${cur} 保存私有化访问令牌（按服务器隔离存储于系统密钥库）。`
+          : `未为 ${cur} 保存私有化访问令牌。请在此直接保存（按服务器隔离存储于系统密钥库；在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中可按实例逐个移除）。`;
       }
       $("save-token").onclick = () => {
         if (busy) return;
@@ -3832,9 +3834,13 @@
       };
       $("clear-token").onclick = () => {
         if (busy) return;
+        const target = activeTokenTarget();
         send({
           op: "delete-token",
-          target: activeTokenTarget(),
+          target,
+          ...(target === "private"
+            ? { private_api_url: $("private_api_url").value.trim() }
+            : {}),
         });
       };
       $("token-input").addEventListener("keydown", (e) => {
@@ -3908,7 +3914,7 @@
           !projectsLoaded &&
           !busy
         ) {
-          const mismatch = privateTokenMismatchMessage();
+          const mismatch = privateTokenAutoQueryBlockMessage();
           if (mismatch) {
             projectListMessage = mismatch;
             renderProjects();
@@ -4579,7 +4585,7 @@
         renderProjects();
         $("project-filter").focus({ preventScroll: true });
         if (!projectsLoaded && pendingAction !== "list-projects") {
-          const mismatch = privateTokenMismatchMessage();
+          const mismatch = privateTokenAutoQueryBlockMessage();
           if (mismatch) {
             projectListMessage = mismatch;
             renderProjects();

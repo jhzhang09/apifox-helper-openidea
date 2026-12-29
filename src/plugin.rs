@@ -364,14 +364,25 @@ fn save_config(ctx: &Invocation, v: &Value) -> Result<(), Error> {
         &serde_json::to_string(&config).map_err(|e| Error::Invalid(e.to_string()))?,
     )
 }
+fn private_token_state_for(raw_url: &str) -> (bool, String) {
+    match apifox::normalize_private_server(raw_url) {
+        Ok(server) => (
+            host::secret_is_set(&apifox::private_token_secret_name(&server)),
+            server,
+        ),
+        Err(_) => (false, String::new()),
+    }
+}
 fn config_state(ctx: &Invocation) -> Result<Value, Error> {
+    let config = load_config(ctx)?;
+    let (private_set, private_server) = private_token_state_for(&config.private_api_url);
     Ok(json!({
         "op": "config",
-        "config": load_config(ctx)?,
+        "config": config,
         "uiPrefs": load_ui_prefs(),
         "tokenSet": host::secret_is_set("apifox_token"),
-        "privateTokenSet": host::secret_is_set("apifox_private_token"),
-        "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
+        "privateTokenSet": private_set,
+        "privateTokenServer": private_server,
         "projectRoot": project(ctx)?.root()?,
         "syncedFingerprints": load_sync_fingerprints(&project(ctx)?.root()?),
     }))
@@ -2208,7 +2219,7 @@ impl Views for ApifoxHelper {
                         }))
                     }
                     "save-token" => {
-                        let (secret_name, label) = secret_target(v["target"].as_str())?;
+                        let (target_kind, label) = secret_target(v["target"].as_str())?;
                         let raw = v["value"].as_str().unwrap_or("").trim();
                         if raw.is_empty() {
                             return Err(Error::Invalid("请先输入访问令牌".into()));
@@ -2216,7 +2227,8 @@ impl Views for ApifoxHelper {
                         if raw.contains(['\r', '\n']) || raw.len() > MAX_TOKEN_BYTES {
                             return Err(Error::Invalid("访问令牌格式无效".into()));
                         }
-                        let bound_server = if secret_name == "apifox_private_token" {
+                        let (private_set, private_server) = if target_kind == "apifox_private_token"
+                        {
                             let raw_url = v
                                 .get("private_api_url")
                                 .and_then(Value::as_str)
@@ -2228,38 +2240,76 @@ impl Views for ApifoxHelper {
                                         .map(|c| c.private_api_url)
                                         .unwrap_or_default()
                                 });
-                            Some(apifox::normalize_private_server(&raw_url)?)
+                            let server = apifox::normalize_private_server(&raw_url)?;
+                            let secret_name = apifox::private_token_secret_name(&server);
+                            host::secret_set(&secret_name, raw)
+                                .map_err(|e| map_secret_error(&secret_name, e))?;
+                            (host::secret_is_set(&secret_name), server)
                         } else {
-                            None
+                            host::secret_set(target_kind, raw)
+                                .map_err(|e| map_secret_error(target_kind, e))?;
+                            let raw_url = v
+                                .get("private_api_url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    load_config(ctx)
+                                        .map(|c| c.private_api_url)
+                                        .unwrap_or_default()
+                                });
+                            private_token_state_for(&raw_url)
                         };
-                        host::secret_set(secret_name, raw)
-                            .map_err(|e| map_secret_error(secret_name, e))?;
-                        if let Some(ref server) = bound_server
-                            && let Err(err) = apifox::set_bound_private_token_server(server)
-                        {
-                            let _ = apifox::clear_bound_private_token_server();
-                            return Err(err);
-                        }
                         Ok(json!({
                             "op": "token-updated",
                             "tokenSet": host::secret_is_set("apifox_token"),
-                            "privateTokenSet": host::secret_is_set("apifox_private_token"),
-                            "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
+                            "privateTokenSet": private_set,
+                            "privateTokenServer": private_server,
                             "message": format!("{label} 已保存到系统密钥库"),
                         }))
                     }
                     "delete-token" => {
-                        let (secret_name, label) = secret_target(v["target"].as_str())?;
-                        host::secret_delete(secret_name)
-                            .map_err(|e| map_secret_error(secret_name, e))?;
-                        if secret_name == "apifox_private_token" {
-                            apifox::clear_bound_private_token_server()?;
-                        }
+                        let (target_kind, label) = secret_target(v["target"].as_str())?;
+                        let (private_set, private_server) = if target_kind == "apifox_private_token"
+                        {
+                            let raw_url = v
+                                .get("private_api_url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    load_config(ctx)
+                                        .map(|c| c.private_api_url)
+                                        .unwrap_or_default()
+                                });
+                            let server = apifox::normalize_private_server(&raw_url)?;
+                            let secret_name = apifox::private_token_secret_name(&server);
+                            host::secret_delete(&secret_name)
+                                .map_err(|e| map_secret_error(&secret_name, e))?;
+                            (host::secret_is_set(&secret_name), server)
+                        } else {
+                            host::secret_delete(target_kind)
+                                .map_err(|e| map_secret_error(target_kind, e))?;
+                            let raw_url = v
+                                .get("private_api_url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    load_config(ctx)
+                                        .map(|c| c.private_api_url)
+                                        .unwrap_or_default()
+                                });
+                            private_token_state_for(&raw_url)
+                        };
                         Ok(json!({
                             "op": "token-updated",
                             "tokenSet": host::secret_is_set("apifox_token"),
-                            "privateTokenSet": host::secret_is_set("apifox_private_token"),
-                            "privateTokenServer": apifox::bound_private_token_server().unwrap_or_default(),
+                            "privateTokenSet": private_set,
+                            "privateTokenServer": private_server,
                             "message": format!("{label} 已从系统密钥库清除"),
                         }))
                     }
